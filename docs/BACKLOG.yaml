@@ -1,0 +1,168 @@
+meta:
+  project_name: Arbitrage Bot
+  version: "0.1"
+  updated_at: "2026-02-14"
+  source_of_truth: "docs/PROJECT_CHARTER.md"
+
+items:
+  - id: AB-001
+    title: Initialize Rust workspace baseline
+    priority: P0
+    status: todo
+    type: engineering
+    dependencies: []
+    scope:
+      - Create Cargo workspace and crate layout
+      - Add base lint/test config
+      - Add CI workflow for fmt/clippy/test
+    acceptance_criteria:
+      - Workspace builds successfully
+      - CI file exists and runs required checks
+      - README quick start is runnable
+    dod:
+      - cargo fmt --all --check
+      - cargo clippy --all-targets --all-features -- -D warnings
+      - cargo test --all
+
+  - id: AB-002
+    title: Build market data ingestion layer
+    priority: P0
+    status: todo
+    type: feature
+    dependencies: [AB-001]
+    scope:
+      - Implement WebSocket primary data stream client
+      - Implement REST fallback/snapshot fetch path
+      - Normalize incoming market events to internal model
+    acceptance_criteria:
+      - Data stream can connect and recover from transient disconnect
+      - REST fallback can refill missing data window
+      - Normalized events are emitted to downstream interface
+    dod:
+      - Unit tests for parser and model mapping
+      - Integration test for reconnect/fallback behavior
+
+  - id: AB-003
+    title: Implement opportunity detection framework
+    priority: P0
+    status: todo
+    type: feature
+    dependencies: [AB-002]
+    scope:
+      - Define strategy interface and execution context
+      - Add placeholder strategy implementation
+      - Emit opportunity events with traceable fields
+    acceptance_criteria:
+      - Strategy interface supports plug-in replacement
+      - Placeholder strategy can consume normalized events
+      - Opportunity event schema is documented
+    dod:
+      - Unit tests for strategy interface contract
+      - E2E path from market event to opportunity event
+
+  - id: AB-004
+    title: Implement paper trading execution pipeline
+    priority: P0
+    status: todo
+    type: feature
+    dependencies: [AB-003]
+    scope:
+      - Simulate order execution from opportunity events
+      - Persist execution events and outcomes
+      - Provide deterministic replay input/output format
+    acceptance_criteria:
+      - Opportunity events can trigger simulated execution
+      - Execution result is persisted with timestamps and IDs
+      - Replay can rebuild one execution timeline
+    dod:
+      - Unit tests for simulator state transitions
+      - Integration test for end-to-end pipeline
+
+  - id: AB-005
+    title: Add observability and runtime stability checks
+    priority: P1
+    status: todo
+    type: reliability
+    dependencies: [AB-004]
+    scope:
+      - Structured logging baseline
+      - Health check endpoint or heartbeat logs
+      - 24h runbook checklist for MVP validation
+    acceptance_criteria:
+      - Key lifecycle events are queryable in logs
+      - Runtime health signal is available
+      - Validation checklist is documented
+    dod:
+      - Log fields documented
+      - Smoke test script for basic runtime checks
+
+  - id: AB-006
+    title: Integrate Fractal Autonomy governance baseline
+    priority: P0
+    status: done
+    type: engineering
+    dependencies: []
+    scope:
+      - Add L1 governance file (`AGENTS.md`)
+      - Add L2 directory indexes (`INDEX.md`, `docs/INDEX.md`, `scripts/INDEX.md`)
+      - Add L3/L4 scripts (`scripts/pre-commit.sh`, `scripts/doc-audit.sh`) and `.fractal-config`
+      - Add Codex semantic-check skill (`.codex/skills/fractal-doc-check/SKILL.md`)
+      - Add integration doc (`docs/FRACTAL_AUTONOMY_INTEGRATION.md`) and README guidance
+    acceptance_criteria:
+      - Fractal system files are present and internally linked
+      - Full audit command `./scripts/doc-audit.sh` passes on repository baseline
+      - Hook installation and usage are documented
+    dod:
+      - ./scripts/doc-audit.sh
+      - Manual verification of touched directory indexes
+
+  - id: AB-007
+    title: Enforce IAC on Rust modules after workspace bootstrap
+    priority: P1
+    status: todo
+    type: governance
+    dependencies: [AB-001, AB-006]
+    scope:
+      - Apply `@Input/@Output/@Pos` headers to core Rust modules
+      - Ensure module-level `INDEX.md` coverage under `src/`
+      - Add examples to developer documentation
+    acceptance_criteria:
+      - All new MVP Rust modules include IAC headers
+      - `scripts/doc-audit.sh` reports no missing `@Pos` for `.rs` files
+      - Module index files are present for active source directories
+    dod:
+      - ./scripts/doc-audit.sh
+      - cargo test --all
+
+  - id: AB-008
+    title: Create pre-coding technical specification baseline
+    priority: P0
+    status: done
+    type: engineering
+    dependencies: [AB-006]
+    scope:
+      - Add architecture, domain, interface, config, error, observability, test specs
+      - Add initial ADR set for core decisions
+      - Bind specs into docs index and AI playbook priority
+    acceptance_criteria:
+      - All technical spec docs are present under docs/
+      - docs/INDEX.md contains links and roles for new docs
+      - AI playbook includes pre-coding spec reading order
+    dod:
+      - ./scripts/doc-audit.sh
+
+  - id: AB-009
+    title: Maintain iterative spec expansion after MVP
+    priority: P1
+    status: todo
+    type: governance
+    dependencies: [AB-008]
+    scope:
+      - Define per-release doc review checklist
+      - Enforce backward-compatible schema/interface evolution
+      - Require ADR for breaking changes
+    acceptance_criteria:
+      - Review checklist documented and used in release workflow
+      - Breaking changes always linked to ADR and migration notes
+    dod:
+      - docs update validated in pre-commit

@@ -1,0 +1,22 @@
+# docs/INDEX
+
+目录定位（Directory Position）：
+- 本目录是项目治理文档中心，定义目标、规则、任务与分形集成方案。
+- 对任意治理边界的修改应优先更新本目录相关文件，再更新代码实现。
+- 所有 AI 执行行为都应以本目录文档为可追溯依据。
+- 当前文档基线已完成 v0.2 架构审阅修复（恢复一致性、幂等键、停机语义、错误矩阵、配置必填规则）。
+
+| 成员 | 地位 | 功能 |
+| --- | --- | --- |
+| [PROJECT_CHARTER.md](PROJECT_CHARTER.md) | 项目章程 | 定义问题、目标、范围、里程碑、DoD |
+| [AI_PLAYBOOK.md](AI_PLAYBOOK.md) | AI 执行规范 | 规定 AI 读取优先级、实现流程与文档契约 |
+| [BACKLOG.yaml](BACKLOG.yaml) | 任务真理源 | 维护任务拆解、依赖、验收标准与状态 |
+| [FRACTAL_AUTONOMY_INTEGRATION.md](FRACTAL_AUTONOMY_INTEGRATION.md) | 分形集成指南 | 说明本仓库 L1-L4 映射、脚本用法、迁移策略 |
+| [ARCHITECTURE.md](ARCHITECTURE.md) | 架构蓝图 | 定义模块边界、数据流、失败路径与扩展钩子 |
+| [DOMAIN_MODEL.md](DOMAIN_MODEL.md) | 领域模型规范 | 统一核心实体、字段语义、时间与精度约束 |
+| [INTERFACE_SPEC.md](INTERFACE_SPEC.md) | 接口契约 | 约束 trait 语义、超时、幂等与版本演进 |
+| [CONFIG_SPEC.md](CONFIG_SPEC.md) | 配置规范 | 定义配置结构、覆盖优先级、校验与密钥策略 |
+| [ERROR_POLICY.md](ERROR_POLICY.md) | 错误治理 | 定义错误分级、重试、熔断与 fail-safe |
+| [OBSERVABILITY_SPEC.md](OBSERVABILITY_SPEC.md) | 可观测性规范 | 统一日志字段、事件名、指标与回放约束 |
+| [TEST_STRATEGY.md](TEST_STRATEGY.md) | 测试策略 | 定义测试分层、门禁与 MVP 回归要求 |
+| [ADR/INDEX.md](ADR/INDEX.md) | 架构决策索引 | 管理关键技术决策记录及后续追踪 |

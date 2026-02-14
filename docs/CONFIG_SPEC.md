@@ -1,0 +1,87 @@
+# CONFIG_SPEC
+
+## Meta
+- version: 0.2
+- status: draft
+- owner: dzc
+- updated_at: 2026-02-14
+- source_of_truth: `docs/PROJECT_CHARTER.md`
+
+## 1. Goal
+定义运行时配置结构与校验规则，防止配置散落在代码中。  
+MVP 阶段优先支持 `TOML + ENV override`。
+
+## 2. Config Precedence
+- P1: `ENV` (highest)
+- P2: runtime config file (e.g. `config/local.toml`)
+- P3: default config file (e.g. `config/default.toml`)
+- P4: hardcoded defaults (lowest, SHOULD 最少使用)
+
+## 2.1 Requiredness Rule
+- R1: 配置加载 MUST 按 precedence 查找，直到命中值。
+- R2: 仅当某项在 P1-P4 全部缺失时，才判定为缺失错误并启动失败。
+- R3: `runtime.mode` 缺省值固定为 `paper`（MVP），即使未设置 ENV 也可启动。
+- R4: 生产环境（CI/Prod）SHOULD 显式提供连接类配置，避免依赖硬编码默认。
+
+## 3. MVP Schema
+```toml
+[runtime]
+mode = "paper"                    # MUST be "paper" in MVP
+run_id = "auto"
+log_level = "info"
+
+[market]
+websocket_url = "wss://example/ws"
+rest_base_url = "https://example/api"
+subscribe_market_ids = ["market-1"]
+rest_snapshot_interval_ms = 15000
+ws_reconnect_min_ms = 500
+ws_reconnect_max_ms = 30000
+
+[strategy]
+enabled = ["placeholder_v1"]
+min_edge_bps = 5
+cooldown_ms = 300
+
+[execution.paper]
+initial_balance = "1000.0"
+max_order_size = "100.0"
+fee_bps = 0
+default_ttl_ms = 10000
+
+[storage]
+backend = "file"
+path = "data/events.jsonl"
+
+[observability]
+emit_json_logs = true
+heartbeat_interval_ms = 5000
+```
+
+## 4. ENV Mapping
+| ENV Key | Target | Required in ENV | Required in Final Config |
+| --- | --- | --- | --- |
+| `ARB_RUNTIME_MODE` | `runtime.mode` | NO | YES (has default) |
+| `ARB_MARKET_WS_URL` | `market.websocket_url` | NO | YES |
+| `ARB_MARKET_REST_URL` | `market.rest_base_url` | NO | YES |
+| `ARB_MARKET_IDS` | `market.subscribe_market_ids` | NO | YES |
+| `ARB_STORAGE_PATH` | `storage.path` | NO | YES |
+
+## 5. Validation Rules
+- V1: `runtime.mode` 在 MVP MUST 等于 `paper`。
+- V2: `market.subscribe_market_ids` MUST 非空。
+- V3: `ws_reconnect_min_ms <= ws_reconnect_max_ms`。
+- V4: `strategy.min_edge_bps >= 0`。
+- V5: `execution.paper.max_order_size > 0`。
+- V6: `storage.path` 父目录不存在时 SHOULD 自动创建。
+- V7: Final config 生成后 MUST 输出一次有效配置摘要（脱敏）。
+
+## 6. Secret Policy
+- MVP SHOULD 不引入真实交易密钥。
+- 若未来引入 API secrets，MUST 仅通过 ENV 或 secret manager 注入。
+- 禁止在仓库提交明文 secret。
+
+## 7. Post-MVP Extension Rules
+- 新配置项 MUST 提供默认值或清晰迁移说明。
+- 删除配置项 MUST 至少保留一个版本兼容读取并给出 deprecated log。
+- 新增执行模式（如 `live`）MUST 通过 ADR 审批。

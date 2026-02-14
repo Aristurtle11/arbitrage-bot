@@ -1,0 +1,124 @@
+# DOMAIN_MODEL
+
+## Meta
+- version: 0.2
+- status: draft
+- owner: dzc
+- updated_at: 2026-02-14
+- source_of_truth: `docs/PROJECT_CHARTER.md`
+
+## 1. Goal
+统一定义套利机器人的核心数据对象，避免不同模块各自解释字段含义。  
+本文件是策略、执行、存储与回放的共同契约。
+
+## 2. Primitive Types
+| Type | Definition | Rule |
+| --- | --- | --- |
+| `RunId` | 本次运行唯一标识（UUID string） | MUST 全局唯一 |
+| `EventId` | 事件唯一标识 | MUST 幂等可判定 |
+| `MarketId` | 市场唯一标识（上游原始 ID） | MUST 原样保留 |
+| `OutcomeId` | 市场 outcome 标识 | MAY 为空（非 outcome 级事件） |
+| `Price` | 价格（Decimal） | MUST `>= 0` |
+| `Size` | 数量（Decimal） | MUST `>= 0` |
+| `Bps` | 基点（1 bps = 0.01%） | 用于 edge/slippage 表达 |
+| `TsMs` | Unix epoch milliseconds (UTC) | MUST 使用 UTC |
+| `SourceSeq` | 上游源序列号（u64） | SHOULD 单调递增 |
+| `IdempotencyKey` | 存储幂等键 | MUST 全局唯一（按 event type） |
+
+## 3. Time Semantics
+- `ts_event_ms`: 上游事件产生时间。
+- `ts_ingest_ms`: 本系统接收时间。
+- `ts_process_ms`: 模块处理完成时间。
+- 延迟分析 MUST 使用以上三个时间点计算。
+
+## 4. Core Entities
+
+### 4.1 MarketEvent
+| Field | Type | Description |
+| --- | --- | --- |
+| `event_id` | `EventId` | 事件幂等键 |
+| `run_id` | `RunId` | 运行会话 |
+| `source` | enum(`ws`,`rest`) | 数据来源 |
+| `market_id` | `MarketId` | 市场标识 |
+| `outcome_id` | `OutcomeId?` | outcome 标识 |
+| `best_bid` | `Price?` | 最优买价 |
+| `best_ask` | `Price?` | 最优卖价 |
+| `last_trade` | `Price?` | 最近成交价 |
+| `bid_size` | `Size?` | 买一数量 |
+| `ask_size` | `Size?` | 卖一数量 |
+| `source_seq` | `SourceSeq?` | 上游源序列 |
+| `recovery_applied` | bool | 是否来自断线恢复补洞流程 |
+| `ts_event_ms` | `TsMs` | 上游时间 |
+| `ts_ingest_ms` | `TsMs` | 入站时间 |
+
+### 4.2 OpportunityEvent
+| Field | Type | Description |
+| --- | --- | --- |
+| `opportunity_id` | string | 机会 ID |
+| `run_id` | `RunId` | 运行会话 |
+| `strategy_id` | string | 策略标识 |
+| `market_id` | `MarketId` | 市场标识 |
+| `edge_bps` | `Bps` | 估计边际收益 |
+| `confidence` | Decimal(0..1) | 信号置信度 |
+| `reason` | string | 触发原因摘要 |
+| `inputs` | map | 核心输入快照 |
+| `ts_decision_ms` | `TsMs` | 决策时间 |
+
+### 4.3 SimOrderIntent
+| Field | Type | Description |
+| --- | --- | --- |
+| `order_id` | string | 模拟订单 ID |
+| `run_id` | `RunId` | 运行会话 |
+| `opportunity_id` | string | 来源机会 ID |
+| `market_id` | `MarketId` | 市场标识 |
+| `side` | enum(`buy`,`sell`) | 买卖方向 |
+| `price` | `Price` | 挂单价格 |
+| `size` | `Size` | 下单数量 |
+| `max_slippage_bps` | `Bps` | 最大滑点容忍 |
+| `ts_submit_ms` | `TsMs` | 提交时间 |
+
+### 4.4 ExecutionEvent
+| Field | Type | Description |
+| --- | --- | --- |
+| `execution_event_id` | string | 执行事件 ID |
+| `order_id` | string | 关联订单 |
+| `order_size` | `Size` | 订单原始数量快照（来自 `SimOrderIntent.size`） |
+| `status` | enum(`accepted`,`partial_fill`,`filled`,`cancelled`,`rejected`,`expired`) | 执行状态 |
+| `filled_size` | `Size` | 已成交数量 |
+| `avg_fill_price` | `Price?` | 平均成交价 |
+| `fee` | Decimal | 手续费（模拟） |
+| `pnl_estimate` | Decimal | 估算盈亏 |
+| `error_code` | string? | 失败码 |
+| `ts_execution_ms` | `TsMs` | 执行时间 |
+
+### 4.5 StoredEvent
+| Field | Type | Description |
+| --- | --- | --- |
+| `stored_event_id` | string | 存储记录 ID |
+| `run_id` | `RunId` | 运行会话 |
+| `event_type` | enum(`market`,`opportunity`,`execution`,`system`) | 事件类型 |
+| `idempotency_key` | `IdempotencyKey` | 统一幂等键（示例：`market:<event_id>`） |
+| `payload` | json | 原始事件载荷 |
+| `ts_persist_ms` | `TsMs` | 持久化时间 |
+
+## 5. Invariants
+- I1: `best_bid <= best_ask`（若两者同时存在）。
+- I2: `filled_size <= order_size`（`order_size` 来源于 `SimOrderIntent.size`）。
+- I3: `status=filled` 时 `filled_size MUST = order_size`。
+- I4: 任意事件 MUST 具备可追踪 ID 与时间戳。
+- I5: 所有金额和价格 MUST 使用 Decimal，禁止 float 直接持久化。
+- I6: `StoredEvent.idempotency_key` MUST 在同一 `event_type` 下唯一。
+
+## 6. State Machine (Paper Execution)
+```text
+created -> accepted -> partial_fill -> filled
+created -> accepted -> cancelled
+created -> rejected
+accepted -> expired
+```
+
+## 7. Post-MVP Extension Rules
+- 新增字段 MUST 默认向后兼容，禁止破坏既有解析路径。
+- 删除字段 MUST 先经历至少一个版本的 deprecated 状态。
+- 新对象类型 MUST 在本文件先定义，再进入实现层。
+- 幂等键计算规则变更 MUST 走 ADR 并提供数据迁移策略。

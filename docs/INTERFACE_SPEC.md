@@ -1,0 +1,95 @@
+# INTERFACE_SPEC
+
+## Meta
+- version: 0.2
+- status: draft
+- owner: dzc
+- updated_at: 2026-02-14
+- source_of_truth: `docs/ARCHITECTURE.md`
+
+## 1. Goal
+定义模块间接口契约，作为 Rust trait 与 adapter 实现的直接蓝图。  
+接口契约变更必须先改本文档，再改代码。
+
+## 2. Core Interface List
+| Interface | Responsibility | Consumer |
+| --- | --- | --- |
+| `MarketStream` | 提供实时行情流 | Ingestion runtime |
+| `SnapshotClient` | 提供 REST 快照/补全数据 | Ingestion runtime |
+| `EventNormalizer` | 原始消息到 `MarketEvent` 的转换 | Strategy runtime |
+| `Strategy` | `MarketEvent` 到 `OpportunityEvent` 的决策接口 | Strategy engine |
+| `ExecutionEngine` | `OpportunityEvent` 到 `ExecutionEvent` 的执行接口 | App orchestrator |
+| `EventStore` | 事件持久化与回放查询 | All runtimes |
+
+## 3. Contract Sketch (Rust-like)
+```rust
+#[async_trait]
+pub trait MarketStream {
+    async fn connect(&self) -> Result<(), IngestionError>;
+    async fn next_message(&mut self) -> Result<RawMarketMessage, IngestionError>;
+    async fn shutdown(&mut self, deadline_ms: u64) -> Result<(), IngestionError>;
+}
+
+#[async_trait]
+pub trait SnapshotClient {
+    async fn fetch_snapshot(&self, market_id: &str) -> Result<RawSnapshot, IngestionError>;
+}
+
+pub trait EventNormalizer {
+    fn normalize(&self, raw: OrderedRawMessage, ctx: &NormalizeContext)
+        -> Result<Vec<MarketEvent>, NormalizeError>;
+}
+
+pub trait Strategy {
+    fn on_market_event(&mut self, event: &MarketEvent, ctx: &StrategyContext)
+        -> Result<Vec<OpportunityEvent>, StrategyError>;
+}
+
+#[async_trait]
+pub trait ExecutionEngine {
+    async fn on_opportunity(&mut self, opp: &OpportunityEvent, ctx: &ExecutionContext)
+        -> Result<Vec<ExecutionEvent>, ExecutionError>;
+    async fn shutdown(&mut self, deadline_ms: u64) -> Result<(), ExecutionError>;
+}
+
+#[async_trait]
+pub trait EventStore {
+    async fn append(&self, event: &StoredEvent) -> Result<(), StorageError>;
+    async fn load_range(&self, query: ReplayQuery) -> Result<Vec<StoredEvent>, StorageError>;
+    async fn flush(&self, deadline_ms: u64) -> Result<(), StorageError>;
+}
+```
+
+## 4. Behavioral Contracts
+- C1: 接口返回错误 MUST 分类到 `docs/ERROR_POLICY.md` 中的标准错误类型。
+- C2: `EventStore.append` MUST 按 `StoredEvent.idempotency_key` 实现幂等写入。
+- C3: `Strategy.on_market_event` MUST 无阻塞 I/O；I/O 由外层 orchestration 负责。
+- C4: `ExecutionEngine` 在 MVP MUST 仅实现 paper trading 语义。
+- C5: 优雅停机时，调用顺序 MUST 为 `MarketStream.shutdown -> ExecutionEngine.shutdown -> EventStore.flush`。
+- C6: 任意 `shutdown/flush` 超时 MUST 返回明确错误码并记录剩余积压量。
+
+## 5. Timeout and Retry Baseline
+| Interface | Timeout | Retry |
+| --- | --- | --- |
+| `MarketStream.connect` | 5s | exponential backoff, max 30s |
+| `SnapshotClient.fetch_snapshot` | 3s | max 3 retries |
+| `EventStore.append` | 2s | max 2 retries |
+| `EventStore.flush` | 5s | no retry, fail-fast |
+
+## 6. Idempotency Contract
+- `MarketEvent`: native key `event_id`。
+- `OpportunityEvent`: native key `opportunity_id`。
+- `ExecutionEvent`: native key `execution_event_id`。
+- 存储层统一键：`StoredEvent.idempotency_key = <event_type>:<native_key>`。
+- 存储层 MUST 支持重复写入不产生重复副作用。
+
+## 7. Recovery Merge Contract
+- M1: Ingestion 层 MUST 先做 `dedup`（按 `event_id`）再做 `reorder`（按 `ts_event_ms/source_seq`）。
+- M2: 对缺失序列 MUST 标记 gap 并触发 REST recovery window。
+- M3: `recovery_applied=true` 的事件 MUST 保留来源标签，供回放核对。
+
+## 8. Versioning Rule
+- 接口变更分级：
+  - 非破坏: 新增方法有默认实现或新增可选字段。
+  - 破坏: 删除方法、修改方法签名、修改必填字段。
+- 破坏性变更 MUST 走 ADR，并在 BACKLOG 中创建迁移任务。

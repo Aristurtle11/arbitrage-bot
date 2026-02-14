@@ -1,0 +1,19 @@
+# Fractal Autonomy System config for Arbitrage Bot
+
+# 源代码扩展名（当前仓库会先对 shell 脚本与后续 rust 代码检查 @Pos）
+SOURCE_EXTENSIONS="rs|sh"
+
+# 排除目录（使用 ERE 正则，按目录名匹配）
+EXCLUDE_DIRS="\\.git|target|\\.codex|node_modules|dist|vendor|__pycache__"
+
+# 检查目录深度（0 = 仅根目录，-1 不建议直接使用）
+INDEX_DEPTH=2
+
+# L4 是否启用 AI 全量语义审计（默认关闭，避免额外成本）
+ENABLE_AI_AUDIT=false
+
+# L3 是否启用 AI 增量语义检查（默认关闭，可按需开启）
+ENABLE_AI_SEMANTIC_CHECK=false
+
+# 开启语义检查时的命令前缀
+AI_SEMANTIC_COMMAND="codex exec"

@@ -1,0 +1,55 @@
+# TEST_STRATEGY
+
+## Meta
+- version: 0.2
+- status: draft
+- owner: dzc
+- updated_at: 2026-02-14
+- source_of_truth: `docs/PROJECT_CHARTER.md`
+
+## 1. Goal
+建立 AI 可执行的测试分层与门禁标准，确保每次迭代不破坏关键链路。  
+MVP 关注稳定性和可回归，不以性能压测为主。
+
+## 2. Test Pyramid
+| Layer | Scope | Requirement |
+| --- | --- | --- |
+| Unit | 纯函数、模型校验、状态机 | MUST |
+| Integration | 模块间接口协作（ingestion/strategy/execution/store） | MUST |
+| E2E | 行情到模拟执行完整链路 | SHOULD |
+| Soak | 长时间稳定运行（24h） | SHOULD |
+
+## 3. Mandatory Unit Tests
+- `DOMAIN_MODEL` invariants 测试。
+- Strategy 接口契约与错误分支测试。
+- Paper execution 状态机测试。
+- Config 加载与校验测试。
+
+## 4. Mandatory Integration Tests
+- WS 断线重连 + REST 补全路径。
+- 恢复合并路径：`dedup -> reorder -> emit` 结果一致性测试。
+- `MarketEvent -> OpportunityEvent` 协作路径。
+- `OpportunityEvent -> ExecutionEvent -> EventStore` 协作路径。
+- 幂等写入与重复消息处理路径。
+- 优雅停机路径：`shutdown -> drain -> flush` 不丢关键事件。
+
+## 5. E2E Baseline Scenario
+1. 输入一段模拟行情序列（含断线和补全场景）。
+2. 触发至少一个机会事件。
+3. 产生至少一个模拟执行事件。
+4. 执行回放，验证链路字段一致性。
+
+## 6. Test Data Policy
+- 测试夹具（fixtures）MUST 版本化。
+- 实际线上敏感数据 MUST 脱敏后再入库。
+- 回放样本 SHOULD 包含正常与异常混合场景。
+
+## 7. CI Gate
+- `cargo fmt --all --check`
+- `cargo clippy --all-targets --all-features -- -D warnings`
+- `cargo test --all`
+- `./scripts/doc-audit.sh`
+
+## 8. Post-MVP Extension Rules
+- 引入 live trading 前 MUST 增加风控策略专项测试。
+- 引入多市场扫描前 MUST 增加负载与背压测试。

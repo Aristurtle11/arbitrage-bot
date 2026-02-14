@@ -1,0 +1,11 @@
+# scripts/INDEX
+
+目录定位（Directory Position）：
+- 本目录承载 Fractal Autonomy System 的执行层（L3）与审计层（L4）脚本。
+- 脚本职责是把文档纪律转为可执行检查，减少人工遗漏。
+- 任何检查逻辑变更都应同步更新本索引与相关使用文档。
+
+| 成员 | 地位 | 功能 |
+| --- | --- | --- |
+| [pre-commit.sh](pre-commit.sh) | L3 执行层 | 提交前增量检查（@Pos 存在性 + INDEX 同步 + 可选语义检查） |
+| [doc-audit.sh](doc-audit.sh) | L4 审计层 | 全量检查（@Pos、INDEX 覆盖、INDEX 幽灵引用、可选语义审计） |
