@@ -1,0 +1,29 @@
+[workspace]
+members = [
+  "crates/app",
+  "crates/domain",
+  "crates/adapters-market",
+  "crates/engine-strategy",
+  "crates/engine-execution",
+  "crates/adapters-storage",
+]
+resolver = "2"
+
+[workspace.package]
+version = "0.1.0"
+edition = "2021"
+license = "MIT"
+
+[workspace.dependencies]
+anyhow = "1.0"
+async-trait = "0.1"
+num-traits = "0.2"
+rust_decimal = { version = "1.36", features = ["serde"] }
+serde = { version = "1.0", features = ["derive"] }
+serde_json = "1.0"
+thiserror = "2.0"
+tokio = { version = "1.43", features = ["macros", "rt-multi-thread", "time", "fs", "io-util", "sync"] }
+tracing = "0.1"
+tracing-appender = "0.2"
+tracing-subscriber = { version = "0.3", features = ["env-filter", "fmt", "json"] }
+uuid = { version = "1.12", features = ["v4"] }

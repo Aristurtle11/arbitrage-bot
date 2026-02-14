@@ -1,6 +1,14 @@
 # Rust build artifacts
 /target/
 
+# Local runtime output artifacts
+/data/*.jsonl
+/data/**/*.jsonl
+/data/*.jsonl.*
+/data/**/*.jsonl.*
+/data/*.ndjson
+/data/**/*.ndjson
+
 # Environment files
 .env
 .env.*

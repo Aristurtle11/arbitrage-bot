@@ -8,7 +8,7 @@ items:
   - id: AB-001
     title: Initialize Rust workspace baseline
     priority: P0
-    status: todo
+    status: done
     type: engineering
     dependencies: []
     scope:

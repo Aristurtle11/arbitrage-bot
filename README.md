@@ -3,9 +3,9 @@
 Rust-based arbitrage bot project baseline with Fractal Autonomy governance.
 
 ## Current Stage
-- Stage: MVP definition and governance baseline
+- Stage: MVP baseline with runnable Rust pipeline
 - Trading mode: paper trading only (no real order placement)
-- Code status: Rust workspace not initialized yet (tracked by `AB-001`)
+- Code status: Rust workspace initialized with end-to-end mock flow
 
 ## Source of Truth
 - Project charter: `docs/PROJECT_CHARTER.md`
@@ -29,8 +29,15 @@ chmod +x scripts/pre-commit.sh scripts/doc-audit.sh
 
 # 3) 手动运行全量审计（L4）
 ./scripts/doc-audit.sh
+
+# 4) 运行最小端到端流程（mock -> strategy -> paper execution -> storage）
+cargo run -p app -- --max-events 20 --event-delay-ms 20 --min-edge-bps 5 --output data/events.jsonl
+
+# 5) 打开 debug 日志（可选，排障用）
+RUST_LOG=debug cargo run -p app -- --max-events 10 --event-delay-ms 10
 ```
 
 ## Quick Notes
 - Primary language: Chinese, with key terms in English
 - Market scope for MVP: limited markets only, no full-market scan
+- Event output: `data/events.jsonl`
