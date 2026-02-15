@@ -5,4 +5,4 @@
 
 | 成员 | 地位 | 功能 |
 | --- | --- | --- |
-| [lib.rs](lib.rs) | 领域核心 | 模型（含全量订单簿层级）、错误（含 `DataIntegrityKind` 分类）、trait、通用时间函数 |
+| [lib.rs](lib.rs) | 领域核心 | 模型（含全量订单簿层级与可比较 `ExecutionStatus`）、错误（含 `DataIntegrityKind` 分类）、trait、通用时间函数 |

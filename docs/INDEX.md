@@ -13,6 +13,9 @@
 - 当前 process stage 已重排为质量优先：先过数据正确性闸门（`AB-013`），再推进策略与 paper 执行（`AB-003/AB-004`），云端观测基线（`AB-014`）后置到 near-live 阶段。
 - 当前已落地数据正确性闸门基线（`AB-013`）：normalizer 语义校验 + `data_integrity_error` 分类日志 + replay 确定性测试 + 一键校验脚本。
 - 当前已落地机会检测框架基线（`AB-003`）：`StrategyEngine` 支持按策略 ID 插拔并聚合输出 `OpportunityEvent`，内置 `placeholder_v1`。
+- 当前已落地 paper 执行管线基线（`AB-004`）：`PaperExecutionEngine` 输出确定性状态机事件（accepted/partial_fill/filled/cancelled/rejected），并可通过回放重建执行时间线。
+- 当前已落地 MVP 可观测性基线（`AB-005`）：新增 `process_heartbeat` 与 `degraded_mode` 生命周期日志，并提供一键 smoke runbook。
+- 当前已收敛运行边界：`app` 默认低噪音日志，交易行为观测优先基于事件存储外置统计，`scripts/check-app-boundary.sh` 作为自动边界守卫。
 
 | 成员 | 地位 | 功能 |
 | --- | --- | --- |
@@ -27,4 +30,5 @@
 | [ERROR_POLICY.md](ERROR_POLICY.md) | 错误治理 | 定义错误分级、重试、熔断与 fail-safe |
 | [OBSERVABILITY_SPEC.md](OBSERVABILITY_SPEC.md) | 可观测性规范 | 统一日志字段、事件名、指标与回放约束 |
 | [TEST_STRATEGY.md](TEST_STRATEGY.md) | 测试策略 | 定义测试分层、门禁与 MVP 回归要求 |
+| [RUNBOOK_MVP_SMOKE.md](RUNBOOK_MVP_SMOKE.md) | MVP 运行手册 | 一键 smoke 校验步骤、产物位置与失败排查 |
 | [ADR/INDEX.md](ADR/INDEX.md) | 架构决策索引 | 管理关键技术决策记录及后续追踪 |

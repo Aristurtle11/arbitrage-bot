@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# @Input 依赖: [.fractal-config, 所有目录 INDEX.md, 受控源文件]
+# @Input 依赖: [.fractal-config, 所有目录 INDEX.md, 受控源文件, scripts/check-app-boundary.sh]
 # @Output 提供: [分形系统全量健康审计报告]
 # @Pos 【身份】 L4 审计层脚本，负责全仓库结构一致性检查。
 #      【权力】 对 @Pos 缺失、INDEX 缺失、索引幽灵引用给出阻断级结果。
@@ -107,8 +107,13 @@ for index in "${index_files[@]}"; do
   done
 done
 
+echo "4) App boundary guard"
+if ! scripts/check-app-boundary.sh; then
+  errors=$((errors + 1))
+fi
+
 if [[ "$ENABLE_AI_AUDIT" == "true" ]]; then
-  echo "4) Optional AI semantic audit"
+  echo "5) Optional AI semantic audit"
   files_for_audit=("${source_files[@]}" "${index_files[@]}")
   if [[ ${#files_for_audit[@]} -gt 0 ]]; then
     read -r -a ai_cmd <<< "$AI_AUDIT_COMMAND"

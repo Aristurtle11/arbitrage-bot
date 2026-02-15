@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# @Input 依赖: [.fractal-config, INDEX.md, docs/INDEX.md, scripts/INDEX.md]
+# @Input 依赖: [.fractal-config, INDEX.md, docs/INDEX.md, scripts/INDEX.md, scripts/check-app-boundary.sh]
 # @Output 提供: [git commit 前的分形增量检查]
 # @Pos 【身份】 L3 执行层脚本，负责提交前的结构纪律检查。
 #      【权力】 对不符合分形规则的提交执行阻断。
@@ -89,8 +89,13 @@ for dir in "${!required_dirs[@]}"; do
   fi
 done
 
+echo "3) app boundary guard"
+if ! scripts/check-app-boundary.sh --staged-only; then
+  errors=$((errors + 1))
+fi
+
 if [[ "$ENABLE_AI_SEMANTIC_CHECK" == "true" ]]; then
-  echo "3) optional AI semantic check"
+  echo "4) optional AI semantic check"
 
   semantic_files=()
   for file in "${staged_files[@]}"; do

@@ -32,6 +32,14 @@ AI 在本仓库中 MUST 按以下顺序读取并遵循信息源：
 - 本项目默认仅 `paper trading`，禁止把真实下单路径放入 MVP 默认流程。
 - 非紧急维护场景，不应绕过分形规则检查。
 
+## Runtime Scope Guardrails (Mandatory)
+1. 交易主程序（Rust App）MUST 保持“窄而稳”，仅承载交易主链路：`ingestion -> strategy -> execution -> risk-minimum -> event persistence`。
+2. 调试、校验、对账、运营分析、云监控等非主链路能力 MUST 与 Rust App 解耦，优先放在外部脚本、独立服务或外部监控栈中实现。
+3. AI MUST NOT 将多种弱相关能力杂糅进单一 Rust App；新增能力若不属于主链路，MUST 先在 `docs/BACKLOG.yaml` 建独立 item 再实施。
+4. 生产默认日志策略 MUST 为低噪音；高频 debug 日志仅可在显式调试模式（如 `RUST_LOG=debug`）下启用。
+5. 可观测性重点 MUST 是交易业务行为（挂单、撤单、成交、PnL、风险状态），而不是仅观察进程存活或控制台输出。
+6. 若实现方案可能扩大 App 边界，AI MUST 先回查 `docs/ARCHITECTURE.md`、`docs/OBSERVABILITY_SPEC.md`，必要时通过 ADR 明确边界后再编码。
+
 ## Suggested Workflow
 1. 先选择或创建 backlog item，并确认 `acceptance_criteria` 与 `dod`。
 2. 开发时同步维护 IAC 头注释和目录 `INDEX.md`。

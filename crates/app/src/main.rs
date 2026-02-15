@@ -19,13 +19,15 @@ use engine_strategy::{MarketStateStore, StrategyEngine};
 use reqwest::Client;
 use rust_decimal::Decimal;
 use serde::Deserialize;
-use std::collections::HashSet;
+use std::collections::{HashSet, VecDeque};
 use tracing::{debug, info, warn};
 use tracing_appender::non_blocking::WorkerGuard;
 use tracing_subscriber::EnvFilter;
 use uuid::Uuid;
 
 const GAMMA_MARKETS_URL: &str = "https://gamma-api.polymarket.com/markets";
+const HEARTBEAT_WINDOW_MS: i64 = 60_000;
+const DEGRADED_RECOVER_WINDOW_MS: i64 = 30_000;
 
 #[derive(Debug, Clone)]
 enum MarketSource {
@@ -53,6 +55,8 @@ struct AppConfig {
     market_rest_url: String,
     max_events: usize,
     event_delay_ms: u64,
+    heartbeat_interval_ms: u64,
+    emit_business_logs: bool,
     simulate_disconnect_every: usize,
     min_edge_bps: i64,
     fee_bps: i64,
@@ -70,6 +74,8 @@ impl Default for AppConfig {
             market_rest_url: "https://clob.polymarket.com".to_string(),
             max_events: 20,
             event_delay_ms: 50,
+            heartbeat_interval_ms: 5_000,
+            emit_business_logs: false,
             simulate_disconnect_every: 0,
             min_edge_bps: 5,
             fee_bps: 0,
@@ -105,6 +111,119 @@ struct RunStats {
     data_integrity_errors: usize,
     data_integrity_schema_errors: usize,
     data_integrity_invariant_errors: usize,
+}
+
+struct RuntimeHealth {
+    degraded: bool,
+    last_data_integrity_error_ts_ms: Option<i64>,
+    last_heartbeat_ts_ms: i64,
+    raw_message_times: VecDeque<i64>,
+    market_event_times: VecDeque<i64>,
+}
+
+impl RuntimeHealth {
+    fn new(now_ms: i64) -> Self {
+        Self {
+            degraded: false,
+            last_data_integrity_error_ts_ms: None,
+            last_heartbeat_ts_ms: now_ms,
+            raw_message_times: VecDeque::new(),
+            market_event_times: VecDeque::new(),
+        }
+    }
+
+    fn record_raw_message(&mut self, ts_ms: i64) {
+        self.raw_message_times.push_back(ts_ms);
+        self.prune_old(ts_ms);
+    }
+
+    fn record_market_event(&mut self, ts_ms: i64) {
+        self.market_event_times.push_back(ts_ms);
+        self.prune_old(ts_ms);
+    }
+
+    fn mark_data_integrity_error(&mut self, run_id: &str, ts_ms: i64) {
+        self.last_data_integrity_error_ts_ms = Some(ts_ms);
+
+        if !self.degraded {
+            self.degraded = true;
+            warn!(
+                event_name = "degraded_mode_entered",
+                run_id = %run_id,
+                reason = "data_integrity_error",
+                "degraded_mode_entered"
+            );
+        }
+    }
+
+    fn maybe_recover_degraded(&mut self, run_id: &str, now_ms: i64) {
+        if !self.degraded {
+            return;
+        }
+
+        if let Some(last_error_ts_ms) = self.last_data_integrity_error_ts_ms {
+            if now_ms - last_error_ts_ms >= DEGRADED_RECOVER_WINDOW_MS {
+                self.degraded = false;
+                self.last_data_integrity_error_ts_ms = None;
+                info!(
+                    event_name = "degraded_mode_exited",
+                    run_id = %run_id,
+                    quiet_window_ms = DEGRADED_RECOVER_WINDOW_MS,
+                    "degraded_mode_exited"
+                );
+            }
+        }
+    }
+
+    fn maybe_emit_heartbeat(
+        &mut self,
+        run_id: &str,
+        stats: &RunStats,
+        now_ms: i64,
+        heartbeat_interval_ms: u64,
+    ) {
+        if now_ms - self.last_heartbeat_ts_ms < heartbeat_interval_ms as i64 {
+            return;
+        }
+
+        self.emit_heartbeat(run_id, stats, now_ms);
+    }
+
+    fn emit_heartbeat(&mut self, run_id: &str, stats: &RunStats, now_ms: i64) {
+        self.prune_old(now_ms);
+
+        info!(
+            event_name = "process_heartbeat",
+            run_id = %run_id,
+            raw_messages = stats.raw_messages,
+            market_events = stats.market_events,
+            opportunities = stats.opportunities,
+            execution_events = stats.execution_events,
+            raw_messages_1m = self.raw_message_times.len(),
+            market_events_1m = self.market_event_times.len(),
+            degraded_mode = self.degraded,
+            pipeline_backlog = 0usize,
+            "process_heartbeat"
+        );
+
+        self.last_heartbeat_ts_ms = now_ms;
+    }
+
+    fn prune_old(&mut self, now_ms: i64) {
+        while matches!(
+            self.raw_message_times.front(),
+            Some(ts_ms) if now_ms - *ts_ms > HEARTBEAT_WINDOW_MS
+        ) {
+            self.raw_message_times.pop_front();
+        }
+
+        while matches!(
+            self.market_event_times.front(),
+            Some(ts_ms) if now_ms - *ts_ms > HEARTBEAT_WINDOW_MS
+        ) {
+            self.market_event_times.pop_front();
+        }
+    }
 }
 
 enum IngestionRuntime {
@@ -291,6 +410,15 @@ fn parse_args() -> Result<AppConfig> {
                     .ok_or_else(|| anyhow!("--event-delay-ms requires a value"))?;
                 cfg.event_delay_ms = value.parse::<u64>()?;
             }
+            "--heartbeat-interval-ms" => {
+                let value = args
+                    .next()
+                    .ok_or_else(|| anyhow!("--heartbeat-interval-ms requires a value"))?;
+                cfg.heartbeat_interval_ms = value.parse::<u64>()?;
+            }
+            "--emit-business-logs" => {
+                cfg.emit_business_logs = true;
+            }
             "--simulate-disconnect-every" => {
                 let value = args
                     .next()
@@ -341,6 +469,10 @@ fn parse_args() -> Result<AppConfig> {
         }
     }
 
+    if cfg.heartbeat_interval_ms == 0 {
+        return Err(anyhow!("--heartbeat-interval-ms must be > 0"));
+    }
+
     Ok(cfg)
 }
 
@@ -356,6 +488,8 @@ fn print_help() {
            --rest-url <URL>              REST snapshot base url\n\
            --max-events <N>              Number of events to process before exit (default: 20)\n\
            --event-delay-ms <MS>         Mock delay between messages (default: 50)\n\
+           --heartbeat-interval-ms <MS>  Heartbeat interval for process health log (default: 5000)\n\
+           --emit-business-logs          Emit high-frequency opportunity/order lifecycle logs (default: off)\n\
            --simulate-disconnect-every <N>\n\
                                          Mock-only: inject a disconnect every N events (default: 0)\n\
            --min-edge-bps <BPS>          Strategy threshold (default: 5)\n\
@@ -365,7 +499,7 @@ fn print_help() {
 }
 
 fn init_tracing() -> WorkerGuard {
-    let filter = EnvFilter::try_from_default_env().unwrap_or_else(|_| EnvFilter::new("info"));
+    let filter = EnvFilter::try_from_default_env().unwrap_or_else(|_| EnvFilter::new("warn"));
     let (non_blocking, guard) = tracing_appender::non_blocking(std::io::stdout());
 
     tracing_subscriber::fmt()
@@ -442,12 +576,15 @@ async fn main() -> Result<()> {
         strategies = ?cfg.strategies,
         max_events = cfg.max_events,
         event_delay_ms = cfg.event_delay_ms,
+        heartbeat_interval_ms = cfg.heartbeat_interval_ms,
+        emit_business_logs = cfg.emit_business_logs,
         simulate_disconnect_every = cfg.simulate_disconnect_every,
         min_edge_bps = cfg.min_edge_bps,
         fee_bps = cfg.fee_bps,
         ws_url = %cfg.market_ws_url,
         rest_url = %cfg.market_rest_url,
         output = %cfg.output_path,
+        event_name = "process_started",
         "process_started"
     );
 
@@ -469,10 +606,12 @@ async fn main() -> Result<()> {
     };
 
     let mut stats = RunStats::default();
+    let mut health = RuntimeHealth::new(domain::now_ms());
 
     ingestion.connect().await?;
 
     while let Some(raw) = ingestion.next_ordered().await? {
+        health.record_raw_message(domain::now_ms());
         stats.raw_messages += 1;
         debug!(
             event_id = %raw.event_id,
@@ -498,11 +637,13 @@ async fn main() -> Result<()> {
                     error_detail = %err.detail(),
                     "data_integrity_error"
                 );
+                health.mark_data_integrity_error(&run_id, domain::now_ms());
                 continue;
             }
         };
         for market_event in market_events {
             stats.market_events += 1;
+            health.record_market_event(domain::now_ms());
             store
                 .append(&StoredEvent::from_market(&run_id, &market_event))
                 .await?;
@@ -521,12 +662,15 @@ async fn main() -> Result<()> {
             let opportunities = strategy.on_market_event(&strategy_event, &strategy_ctx)?;
             for opp in opportunities {
                 stats.opportunities += 1;
-                info!(
-                    opportunity_id = %opp.opportunity_id,
-                    edge_bps = opp.edge_bps,
-                    market_id = %opp.market_id,
-                    "opportunity_emitted"
-                );
+                if cfg.emit_business_logs {
+                    info!(
+                        event_name = "opportunity_emitted",
+                        opportunity_id = %opp.opportunity_id,
+                        edge_bps = opp.edge_bps,
+                        market_id = %opp.market_id,
+                        "opportunity_emitted"
+                    );
+                }
 
                 store
                     .append(&StoredEvent::from_opportunity(&run_id, &opp))
@@ -535,13 +679,26 @@ async fn main() -> Result<()> {
                 let executions = execution.on_opportunity(&opp, &execution_ctx).await?;
                 for exec in executions {
                     stats.execution_events += 1;
-                    info!(
-                        execution_event_id = %exec.execution_event_id,
-                        order_id = %exec.order_id,
-                        status = ?exec.status,
-                        pnl = %exec.pnl_estimate,
-                        "paper_order_updated"
-                    );
+                    if cfg.emit_business_logs {
+                        if matches!(exec.status, domain::ExecutionStatus::Accepted) {
+                            info!(
+                                event_name = "paper_order_submitted",
+                                execution_event_id = %exec.execution_event_id,
+                                order_id = %exec.order_id,
+                                status = ?exec.status,
+                                "paper_order_submitted"
+                            );
+                        } else {
+                            info!(
+                                event_name = "paper_order_updated",
+                                execution_event_id = %exec.execution_event_id,
+                                order_id = %exec.order_id,
+                                status = ?exec.status,
+                                pnl = %exec.pnl_estimate,
+                                "paper_order_updated"
+                            );
+                        }
+                    }
 
                     store
                         .append(&StoredEvent::from_execution(&run_id, &exec))
@@ -550,11 +707,19 @@ async fn main() -> Result<()> {
             }
         }
 
+        let now_ms = domain::now_ms();
+        health.maybe_recover_degraded(&run_id, now_ms);
+        health.maybe_emit_heartbeat(&run_id, &stats, now_ms, cfg.heartbeat_interval_ms);
+
         if stats.raw_messages >= cfg.max_events {
             info!(max_events = cfg.max_events, "max event threshold reached");
             break;
         }
     }
+
+    let final_health_now_ms = domain::now_ms();
+    health.maybe_recover_degraded(&run_id, final_health_now_ms);
+    health.emit_heartbeat(&run_id, &stats, final_health_now_ms);
 
     ingestion.shutdown(2_000).await?;
     execution.shutdown(2_000).await?;
@@ -577,7 +742,9 @@ async fn main() -> Result<()> {
         data_integrity_errors = stats.data_integrity_errors,
         data_integrity_schema_errors = stats.data_integrity_schema_errors,
         data_integrity_invariant_errors = stats.data_integrity_invariant_errors,
+        degraded_mode = health.degraded,
         persisted_events = replay.len(),
+        event_name = "process_terminating",
         "process_terminating"
     );
 
@@ -598,6 +765,7 @@ async fn main() -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use domain::{DataSource, EventType, MarketEvent, ReplayQuery};
 
     #[test]
     fn resolve_market_from_records_extracts_token_ids() {
@@ -628,5 +796,113 @@ mod tests {
         let err = resolve_market_from_records(&records, "missing-market")
             .expect_err("should fail on unknown slug");
         assert!(err.to_string().contains("market slug not found"));
+    }
+
+    #[tokio::test]
+    async fn market_to_execution_pipeline_persists_replayable_timeline() {
+        let run_id = format!("run-{}", Uuid::new_v4());
+        let mut output_path = std::env::temp_dir();
+        output_path.push(format!("ab004_pipeline_{run_id}.jsonl"));
+
+        let store = JsonlEventStore::new(&output_path)
+            .await
+            .expect("store should be created");
+        let mut state_store = MarketStateStore::new();
+        let mut strategy = StrategyEngine::from_builtin_ids(&["placeholder_v1".to_string()], 1)
+            .expect("strategy engine should be created");
+        let mut execution = PaperExecutionEngine::new(0, Decimal::new(10, 0));
+
+        let market_event = MarketEvent {
+            event_id: "test-market-1".to_string(),
+            run_id: run_id.clone(),
+            source: DataSource::Ws,
+            market_id: "market-1".to_string(),
+            outcome_id: Some("yes".to_string()),
+            best_bid: Some(Decimal::new(55, 2)),
+            best_ask: Some(Decimal::new(50, 2)),
+            last_trade: Some(Decimal::new(52, 2)),
+            bid_size: Some(Decimal::new(10, 0)),
+            ask_size: Some(Decimal::new(10, 0)),
+            book_bids: vec![],
+            book_asks: vec![],
+            source_seq: Some(1),
+            recovery_applied: false,
+            ts_event_ms: domain::now_ms(),
+            ts_ingest_ms: domain::now_ms(),
+        };
+
+        store
+            .append(&StoredEvent::from_market(&run_id, &market_event))
+            .await
+            .expect("market event should be persisted");
+
+        let hydrated = state_store.apply_event(&market_event);
+        let opportunities = strategy
+            .on_market_event(
+                &hydrated,
+                &StrategyContext {
+                    run_id: run_id.clone(),
+                },
+            )
+            .expect("strategy should emit opportunities");
+        assert_eq!(opportunities.len(), 1);
+
+        let opp = &opportunities[0];
+        store
+            .append(&StoredEvent::from_opportunity(&run_id, opp))
+            .await
+            .expect("opportunity should be persisted");
+
+        let executions = execution
+            .on_opportunity(
+                opp,
+                &ExecutionContext {
+                    run_id: run_id.clone(),
+                },
+            )
+            .await
+            .expect("execution should run");
+        assert!(
+            !executions.is_empty(),
+            "should produce at least one execution event"
+        );
+        for exec in &executions {
+            store
+                .append(&StoredEvent::from_execution(&run_id, exec))
+                .await
+                .expect("execution event should be persisted");
+        }
+
+        store.flush(1_000).await.expect("flush should succeed");
+        let replay = store
+            .load_range(ReplayQuery {
+                run_id: run_id.clone(),
+                start_ts_ms: None,
+                end_ts_ms: None,
+            })
+            .await
+            .expect("replay should load");
+
+        let market_count = replay
+            .iter()
+            .filter(|event| matches!(event.event_type, EventType::Market))
+            .count();
+        let opportunity_count = replay
+            .iter()
+            .filter(|event| matches!(event.event_type, EventType::Opportunity))
+            .count();
+        let execution_count = replay
+            .iter()
+            .filter(|event| matches!(event.event_type, EventType::Execution))
+            .count();
+
+        assert_eq!(market_count, 1);
+        assert_eq!(opportunity_count, 1);
+        assert!(
+            execution_count >= 1,
+            "replay must contain execution timeline events"
+        );
+
+        let _ = tokio::fs::remove_file(&output_path).await;
     }
 }

@@ -4,14 +4,14 @@
 - 本文件是项目根目录的结构索引，用于声明当前成员及其职责位置。
 - 任何根目录成员变更都需要在同一提交中同步更新本文件。
 - 项目业务目标与边界以 `docs/PROJECT_CHARTER.md` 为唯一真理来源。
-- 当前根目录已支持 mock 与真实 Polymarket endpoint adapter 的运行命令，支持 `--market-slug` 自动解析 token ids、`--strategies` 策略插件启用，并包含 AB-013 数据正确性闸门脚本用法（见 `README.md`）。
+- 当前根目录已支持 mock 与真实 Polymarket endpoint adapter 的运行命令，支持 `--market-slug` 自动解析 token ids、`--strategies` 策略插件启用，并包含 AB-013 数据闸门、AB-004 paper 执行状态机、AB-005 运行 smoke 校验，以及“App 主链路最小化 + 外置业务观测脚本”实践说明（见 `README.md`）。
 
 | 成员 | 地位 | 功能 |
 | --- | --- | --- |
 | [Cargo.toml](Cargo.toml) | Rust workspace 根配置 | 管理成员 crate 与共享依赖版本 |
 | [README.md](README.md) | 项目入口 | 说明项目阶段、范围与快速使用方式 |
 | [.gitignore](.gitignore) | 仓库忽略规则 | 统一忽略构建产物、环境文件与本地临时文件 |
-| [AGENTS.md](AGENTS.md) | L1 意识层规则 | Codex 对话启动时加载的项目级治理规则（含 session 启动文档引导与过程回查要求） |
+| [AGENTS.md](AGENTS.md) | L1 意识层规则 | Codex 对话启动时加载的项目级治理规则（含 session 启动文档引导、过程回查要求、以及“Rust App 主链路最小化 + 非核心能力外置”强约束） |
 | [.fractal-config](.fractal-config) | L4 配置 | 定义审计扫描范围、扩展名、排除目录、AI 审计开关 |
 | [fractal-autonomy-system.md](fractal-autonomy-system.md) | 方法论文档 | 分形自治系统完整方法与原理说明 |
 | [crates/INDEX.md](crates/INDEX.md) | Rust 代码索引 | 约束 app/domain/adapters/engine 分层结构 |

@@ -4,7 +4,7 @@
 - version: 0.2
 - status: draft
 - owner: dzc
-- updated_at: 2026-02-14
+- updated_at: 2026-02-15
 - source_of_truth: `docs/ERROR_POLICY.md`
 
 ## 1. Goal
@@ -13,6 +13,7 @@ MVP 以结构化日志为核心，指标为最小集合。
 
 ## 2. Log Format
 - MUST 使用 JSON lines。
+- 运行默认日志级别 SHOULD 为 `warn`（低噪音）；高频业务日志仅在显式调试/观测模式开启。
 - 每条日志 MUST 包含以下通用字段：
   - `ts_ms`
   - `level`
@@ -64,15 +65,23 @@ MVP 以结构化日志为核心，指标为最小集合。
 ## 6. Health Signals
 - 心跳日志：每 `heartbeat_interval_ms` 输出一次 `process_heartbeat`。
 - 心跳 MUST 包含：
-  - 最近 1 分钟事件吞吐
-  - 当前 degraded 状态
-  - 队列积压长度
+  - 最近 1 分钟事件吞吐（`raw_messages_1m`、`market_events_1m`）
+  - 当前 degraded 状态（`degraded_mode`）
+  - 队列积压长度（`pipeline_backlog`）
 
-## 7. Replay Support
+## 7. MVP Smoke Validation
+- MUST 提供本地一键 smoke 校验命令：`scripts/verify-mvp-smoke.sh`。
+- 校验清单与产物路径 MUST 记录于 `docs/RUNBOOK_MVP_SMOKE.md`。
+
+## 8. Business Observability (Externalized)
+- 交易行为观测 SHOULD 基于 `EventStore` 持久化事件，而不是依赖持续控制台日志。
+- MVP 推荐脚本：`scripts/report-trade-activity.sh`，用于输出执行状态分布、错误码分布与 PnL 估算摘要。
+
+## 9. Replay Support
 - 事件存储 MUST 可按 `run_id + ts range` 查询。
 - 回放结果 MUST 可重建一条机会与执行链路。
 - 回放一致性差异 MUST 输出 `replay_mismatch` 事件。
 
-## 8. Post-MVP Extension Rules
+## 10. Post-MVP Extension Rules
 - 指标体系扩展 SHOULD 兼容 Prometheus 命名规范。
 - 若引入 tracing 系统，MUST 保持与当前 correlation keys 可映射。

@@ -25,7 +25,7 @@ Rust-based arbitrage bot project baseline with Fractal Autonomy governance.
 ln -sf ../../scripts/pre-commit.sh .git/hooks/pre-commit
 
 # 2) 赋予脚本执行权限
-chmod +x scripts/pre-commit.sh scripts/doc-audit.sh
+chmod +x scripts/*.sh
 
 # 3) 手动运行全量审计（L4）
 ./scripts/doc-audit.sh
@@ -36,10 +36,23 @@ cargo run -p app -- --max-events 20 --event-delay-ms 20 --min-edge-bps 5 --strat
 # 5) 打开 debug 日志（可选，排障用）
 RUST_LOG=debug cargo run -p app -- --max-events 10 --event-delay-ms 10
 
+# 5.1) 仅在需要时打开高频业务日志（机会/订单生命周期）
+RUST_LOG=info cargo run -p app -- \
+  --emit-business-logs \
+  --max-events 20 \
+  --event-delay-ms 20
+
 # 6) 模拟断线并验证 REST fallback（每 5 条触发一次瞬时断线）
 RUST_LOG=debug cargo run -p app -- --max-events 20 --simulate-disconnect-every 5 --event-delay-ms 10
 
-# 7) 接入真实 Polymarket 公开行情（无需私钥）
+# 7) 观察结构化 heartbeat（AB-005）
+RUST_LOG=info cargo run -p app -- \
+  --max-events 60 \
+  --event-delay-ms 20 \
+  --heartbeat-interval-ms 200 \
+  --output data/events_heartbeat.jsonl
+
+# 8) 接入真实 Polymarket 公开行情（无需私钥）
 RUST_LOG=info cargo run -p app -- \
   --source polymarket \
   --market-ids <token_id_1,token_id_2> \
@@ -48,7 +61,7 @@ RUST_LOG=info cargo run -p app -- \
   --rest-url https://clob.polymarket.com \
   --output data/events_polymarket.jsonl
 
-# 8) 按市场 slug 自动解析并订阅全部 outcome token（更易读）
+# 9) 按市场 slug 自动解析并订阅全部 outcome token（更易读）
 RUST_LOG=info cargo run -p app -- \
   --source polymarket \
   --strategies placeholder_v1 \
@@ -56,20 +69,29 @@ RUST_LOG=info cargo run -p app -- \
   --max-events 10 \
   --output data/events_polymarket_slug.jsonl
 
-# 9) 校验 app 解析结果与官方 WS 是否同步（hash + 字段级）
+# 10) 校验 app 解析结果与官方 WS 是否同步（hash + 字段级）
 scripts/verify-ws-sync.sh \
   --token-id <token_id> \
   --duration-sec 20
 
-# 10) 校验官方 WS 与 REST 的 top-of-book 是否在时间窗内一致
+# 11) 校验官方 WS 与 REST 的 top-of-book 是否在时间窗内一致
 scripts/verify-top-of-book.sh \
   --token-id <token_id> \
   --duration-sec 20
 
-# 11) 一键执行数据正确性闸门（推荐）
+# 12) 一键执行数据正确性闸门（推荐）
 scripts/verify-data-gate.sh \
   --token-id <token_id> \
   --duration-sec 20
+
+# 13) 一键执行 MVP 运行烟雾检查（lifecycle + heartbeat + execution）
+scripts/verify-mvp-smoke.sh
+
+# 14) 基于事件文件输出交易行为摘要（不依赖控制台日志）
+scripts/report-trade-activity.sh --input data/smoke_events.jsonl
+
+# 15) 手动执行 App 边界守卫检查
+scripts/check-app-boundary.sh
 ```
 
 ## Quick Notes
@@ -79,4 +101,9 @@ scripts/verify-data-gate.sh \
 - Real endpoint adapter: Polymarket public WS + REST fallback
 - Slug helper: `--market-slug` 可自动解析 market 的全部 outcome token ids
 - Strategy plugins: `--strategies` 可按 ID 启用策略（当前内置 `placeholder_v1`）
+- Paper execution: 产出 `accepted` + 终态（`partial_fill/filled/cancelled/rejected`）执行事件，便于回放重建时间线
 - Data gate: `verify-data-gate.sh` 可一键执行 AB-013 核心校验
+- Observability baseline: 支持 `process_heartbeat`、`degraded_mode_entered/exited`、`process_terminating` 结构化事件
+- Smoke check: `verify-mvp-smoke.sh` 可快速验证 AB-005 运行健康信号
+- Runtime logging policy: 默认低噪音（`warn`）；高频业务日志需显式 `--emit-business-logs`
+- Trade observability: 推荐从 `EventStore(JSONL)` 使用 `report-trade-activity.sh` 做外置统计

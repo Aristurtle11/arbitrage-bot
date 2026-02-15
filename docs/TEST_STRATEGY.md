@@ -4,7 +4,7 @@
 - version: 0.2
 - status: draft
 - owner: dzc
-- updated_at: 2026-02-14
+- updated_at: 2026-02-15
 - source_of_truth: `docs/PROJECT_CHARTER.md`
 
 ## 1. Goal
@@ -32,6 +32,7 @@ MVP 关注稳定性和可回归，不以性能压测为主。
 - `OpportunityEvent -> ExecutionEvent -> EventStore` 协作路径。
 - 幂等写入与重复消息处理路径。
 - 优雅停机路径：`shutdown -> drain -> flush` 不丢关键事件。
+- MVP 运行 smoke：`scripts/verify-mvp-smoke.sh` 验证 lifecycle/heartbeat/执行事件存在性。
 
 ## 5. E2E Baseline Scenario
 1. 输入一段模拟行情序列（含断线和补全场景）。

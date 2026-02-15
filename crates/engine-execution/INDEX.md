@@ -6,4 +6,4 @@
 | 成员 | 地位 | 功能 |
 | --- | --- | --- |
 | [Cargo.toml](Cargo.toml) | crate 配置 | 声明执行层依赖 |
-| [src/INDEX.md](src/INDEX.md) | 源码索引 | paper execution 实现 |
+| [src/INDEX.md](src/INDEX.md) | 源码索引 | paper execution 状态机实现与确定性回放执行事件输出 |

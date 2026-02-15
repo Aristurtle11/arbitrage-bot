@@ -25,7 +25,7 @@ process_stages:
 
   - id: PS-2
     name: Strategy and Paper Pipeline
-    status: in_progress
+    status: done
     objective: 产出稳定 OpportunityEvent 并打通 paper execution 事件链。
     items: [AB-003, AB-004]
     stage_exit_criteria:
@@ -34,7 +34,7 @@ process_stages:
 
   - id: PS-3
     name: MVP Observability Baseline
-    status: pending
+    status: done
     objective: 在不依赖控制台实时日志的前提下建立基础运行可观测性。
     items: [AB-005]
     stage_exit_criteria:
@@ -197,7 +197,7 @@ items:
   - id: AB-004
     title: Implement paper trading execution pipeline
     priority: P0
-    status: todo
+    status: done
     type: feature
     dependencies: [AB-003]
     scope:
@@ -215,7 +215,7 @@ items:
   - id: AB-005
     title: Add MVP observability and runtime stability checks
     priority: P1
-    status: todo
+    status: done
     type: reliability
     dependencies: [AB-004]
     scope:
