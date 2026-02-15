@@ -4,7 +4,7 @@
 - version: 0.2
 - status: draft
 - owner: dzc
-- updated_at: 2026-02-14
+- updated_at: 2026-02-15
 - source_of_truth: `docs/PROJECT_CHARTER.md`
 
 ## 1. Goal
@@ -40,15 +40,19 @@ ws_reconnect_min_ms = 500
 ws_reconnect_max_ms = 30000
 
 [strategy]
-enabled = ["placeholder_v1"]
+enabled = ["book_edge_v1"]
 min_edge_bps = 5
-cooldown_ms = 300
 
 [execution.paper]
-initial_balance = "1000.0"
-max_order_size = "100.0"
+order_size = "10.0"
 fee_bps = 0
-default_ttl_ms = 10000
+default_ttl_ms = 3000
+
+[risk]
+max_order_size = "50.0"
+max_total_exposure = "500.0"
+cooldown_ms = 0
+circuit_breaker_rejections = 5
 
 [storage]
 backend = "file"
@@ -67,17 +71,27 @@ heartbeat_interval_ms = 5000
 | `ARB_MARKET_WS_URL` | `market.websocket_url` | NO | YES |
 | `ARB_MARKET_REST_URL` | `market.rest_base_url` | NO | YES |
 | `ARB_MARKET_IDS` | `market.subscribe_market_ids` | NO | YES |
+| `ARB_ORDER_SIZE` | `execution.paper.order_size` | NO | YES |
+| `ARB_FEE_BPS` | `execution.paper.fee_bps` | NO | YES |
+| `ARB_RISK_MAX_ORDER_SIZE` | `risk.max_order_size` | NO | YES |
+| `ARB_RISK_MAX_TOTAL_EXPOSURE` | `risk.max_total_exposure` | NO | YES |
+| `ARB_RISK_COOLDOWN_MS` | `risk.cooldown_ms` | NO | YES |
+| `ARB_RISK_CIRCUIT_BREAKER_REJECTIONS` | `risk.circuit_breaker_rejections` | NO | YES |
 | `ARB_STORAGE_PATH` | `storage.path` | NO | YES |
 
 ## 5. Validation Rules
 - V1: `runtime.mode` 在 MVP MUST 等于 `paper`。
 - V2: `market.subscribe_market_ids` MUST 非空。
 - V3: `ws_reconnect_min_ms <= ws_reconnect_max_ms`。
-- V4: `strategy.min_edge_bps >= 0`。
-- V5: `execution.paper.max_order_size > 0`。
+- V4: `execution.paper.order_size > 0`。
+- V5: `execution.paper.fee_bps >= 0`。
 - V6: `storage.path` 父目录不存在时 SHOULD 自动创建。
 - V7: Final config 生成后 MUST 输出一次有效配置摘要（脱敏）。
 - V8: `market.source=polymarket` 时 `subscribe_market_ids` MUST 使用真实 token ids，禁止占位值。
+- V9: `risk.max_order_size > 0`。
+- V10: `risk.max_total_exposure > 0`。
+- V11: `risk.cooldown_ms >= 0`。
+- V12: `risk.circuit_breaker_rejections >= 1`。
 
 ## 6. Secret Policy
 - MVP SHOULD 不引入真实交易密钥。

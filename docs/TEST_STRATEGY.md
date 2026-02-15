@@ -29,6 +29,7 @@ MVP 关注稳定性和可回归，不以性能压测为主。
 - WS 断线重连 + REST 补全路径。
 - 恢复合并路径：`dedup -> reorder -> emit` 结果一致性测试。
 - `MarketEvent -> OpportunityEvent` 协作路径。
+- `OpportunityEvent -> RiskGuard -> ExecutionEvent` pass/reject 双分支协作路径。
 - `OpportunityEvent -> ExecutionEvent -> EventStore` 协作路径。
 - 幂等写入与重复消息处理路径。
 - 优雅停机路径：`shutdown -> drain -> flush` 不丢关键事件。

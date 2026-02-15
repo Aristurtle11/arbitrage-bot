@@ -4,6 +4,8 @@
 //      【权力】 连接 mock/real 行情源、策略、执行、存储四层并驱动运行。
 //      【约束】 当前仅运行公开行情与 paper 模式，不接入私有交易权限。
 
+mod risk_guard;
+
 use adapters_market::{
     MockMarketStream, MockSnapshotClient, PolymarketRestSnapshotClient, PolymarketWsMarketStream,
     ResilientIngestion, SimpleEventNormalizer,
@@ -17,6 +19,7 @@ use domain::{
 use engine_execution::PaperExecutionEngine;
 use engine_strategy::{MarketStateStore, StrategyEngine};
 use reqwest::Client;
+use risk_guard::{build_risk_rejection_event, RiskDecision, RiskGuard, RiskGuardConfig};
 use rust_decimal::Decimal;
 use serde::Deserialize;
 use std::collections::{HashSet, VecDeque};
@@ -59,7 +62,12 @@ struct AppConfig {
     emit_business_logs: bool,
     simulate_disconnect_every: usize,
     min_edge_bps: i64,
+    order_size: Decimal,
     fee_bps: i64,
+    risk_max_order_size: Decimal,
+    risk_max_total_exposure: Decimal,
+    risk_cooldown_ms: u64,
+    risk_circuit_breaker_rejections: u32,
     output_path: String,
 }
 
@@ -68,7 +76,7 @@ impl Default for AppConfig {
         Self {
             source: MarketSource::Mock,
             market_ids: vec!["market-1".to_string()],
-            strategies: vec!["placeholder_v1".to_string()],
+            strategies: vec!["book_edge_v1".to_string()],
             market_slug: None,
             market_ws_url: "wss://ws-subscriptions-clob.polymarket.com/ws/market".to_string(),
             market_rest_url: "https://clob.polymarket.com".to_string(),
@@ -78,7 +86,12 @@ impl Default for AppConfig {
             emit_business_logs: false,
             simulate_disconnect_every: 0,
             min_edge_bps: 5,
+            order_size: Decimal::new(10, 0),
             fee_bps: 0,
+            risk_max_order_size: Decimal::new(50, 0),
+            risk_max_total_exposure: Decimal::new(500, 0),
+            risk_cooldown_ms: 0,
+            risk_circuit_breaker_rejections: 5,
             output_path: "data/events.jsonl".to_string(),
         }
     }
@@ -108,6 +121,7 @@ struct RunStats {
     market_events: usize,
     opportunities: usize,
     execution_events: usize,
+    risk_rejections: usize,
     data_integrity_errors: usize,
     data_integrity_schema_errors: usize,
     data_integrity_invariant_errors: usize,
@@ -199,6 +213,7 @@ impl RuntimeHealth {
             market_events = stats.market_events,
             opportunities = stats.opportunities,
             execution_events = stats.execution_events,
+            risk_rejections = stats.risk_rejections,
             raw_messages_1m = self.raw_message_times.len(),
             market_events_1m = self.market_event_times.len(),
             degraded_mode = self.degraded,
@@ -431,11 +446,41 @@ fn parse_args() -> Result<AppConfig> {
                     .ok_or_else(|| anyhow!("--min-edge-bps requires a value"))?;
                 cfg.min_edge_bps = value.parse::<i64>()?;
             }
+            "--order-size" => {
+                let value = args
+                    .next()
+                    .ok_or_else(|| anyhow!("--order-size requires a value"))?;
+                cfg.order_size = value.parse::<Decimal>()?;
+            }
             "--fee-bps" => {
                 let value = args
                     .next()
                     .ok_or_else(|| anyhow!("--fee-bps requires a value"))?;
                 cfg.fee_bps = value.parse::<i64>()?;
+            }
+            "--risk-max-order-size" => {
+                let value = args
+                    .next()
+                    .ok_or_else(|| anyhow!("--risk-max-order-size requires a value"))?;
+                cfg.risk_max_order_size = value.parse::<Decimal>()?;
+            }
+            "--risk-max-total-exposure" => {
+                let value = args
+                    .next()
+                    .ok_or_else(|| anyhow!("--risk-max-total-exposure requires a value"))?;
+                cfg.risk_max_total_exposure = value.parse::<Decimal>()?;
+            }
+            "--risk-cooldown-ms" => {
+                let value = args
+                    .next()
+                    .ok_or_else(|| anyhow!("--risk-cooldown-ms requires a value"))?;
+                cfg.risk_cooldown_ms = value.parse::<u64>()?;
+            }
+            "--risk-circuit-breaker-rejections" => {
+                let value = args
+                    .next()
+                    .ok_or_else(|| anyhow!("--risk-circuit-breaker-rejections requires a value"))?;
+                cfg.risk_circuit_breaker_rejections = value.parse::<u32>()?;
             }
             "--output" => {
                 cfg.output_path = args
@@ -472,6 +517,15 @@ fn parse_args() -> Result<AppConfig> {
     if cfg.heartbeat_interval_ms == 0 {
         return Err(anyhow!("--heartbeat-interval-ms must be > 0"));
     }
+    if cfg.order_size <= Decimal::ZERO {
+        return Err(anyhow!("--order-size must be > 0"));
+    }
+    if cfg.risk_max_order_size <= Decimal::ZERO {
+        return Err(anyhow!("--risk-max-order-size must be > 0"));
+    }
+    if cfg.risk_max_total_exposure <= Decimal::ZERO {
+        return Err(anyhow!("--risk-max-total-exposure must be > 0"));
+    }
 
     Ok(cfg)
 }
@@ -482,7 +536,7 @@ fn print_help() {
          Options:\n\
            --source <mock|polymarket>    Data source (default: mock)\n\
            --market-ids <id1,id2>        Subscribed token/market ids\n\
-           --strategies <s1,s2>          Enabled strategy plugins (default: placeholder_v1)\n\
+           --strategies <s1,s2>          Enabled strategy plugins (default: book_edge_v1)\n\
            --market-slug <slug>          Resolve slug to all outcome token ids (polymarket)\n\
            --ws-url <URL>                Market websocket url\n\
            --rest-url <URL>              REST snapshot base url\n\
@@ -493,7 +547,14 @@ fn print_help() {
            --simulate-disconnect-every <N>\n\
                                          Mock-only: inject a disconnect every N events (default: 0)\n\
            --min-edge-bps <BPS>          Strategy threshold (default: 5)\n\
+           --order-size <SIZE>           Paper execution order size (default: 10)\n\
            --fee-bps <BPS>               Paper fee in bps (default: 0)\n\
+           --risk-max-order-size <SIZE>  Risk cap: max single order size (default: 50)\n\
+           --risk-max-total-exposure <SIZE>\n\
+                                         Risk cap: max cumulative filled exposure (default: 500)\n\
+           --risk-cooldown-ms <MS>       Risk rule: per-market cooldown window (default: 0)\n\
+           --risk-circuit-breaker-rejections <N>\n\
+                                         Risk rule: consecutive rejection threshold for circuit open (default: 5)\n\
            --output <PATH>               JSONL output path (default: data/events.jsonl)\n"
     );
 }
@@ -580,7 +641,12 @@ async fn main() -> Result<()> {
         emit_business_logs = cfg.emit_business_logs,
         simulate_disconnect_every = cfg.simulate_disconnect_every,
         min_edge_bps = cfg.min_edge_bps,
+        order_size = %cfg.order_size,
         fee_bps = cfg.fee_bps,
+        risk_max_order_size = %cfg.risk_max_order_size,
+        risk_max_total_exposure = %cfg.risk_max_total_exposure,
+        risk_cooldown_ms = cfg.risk_cooldown_ms,
+        risk_circuit_breaker_rejections = cfg.risk_circuit_breaker_rejections,
         ws_url = %cfg.market_ws_url,
         rest_url = %cfg.market_rest_url,
         output = %cfg.output_path,
@@ -590,9 +656,17 @@ async fn main() -> Result<()> {
 
     let mut ingestion = build_runtime(&run_id, &cfg);
     let normalizer = SimpleEventNormalizer;
-    let mut strategy = StrategyEngine::from_builtin_ids(&cfg.strategies, cfg.min_edge_bps)?;
+    let mut strategy =
+        StrategyEngine::from_builtin_ids(&cfg.strategies, cfg.min_edge_bps, cfg.fee_bps)?;
     let mut market_state = MarketStateStore::new();
-    let mut execution = PaperExecutionEngine::new(cfg.fee_bps, Decimal::new(10, 0));
+    let mut execution = PaperExecutionEngine::new(cfg.fee_bps, cfg.order_size);
+    let mut risk_guard = RiskGuard::new();
+    let risk_cfg = RiskGuardConfig {
+        max_order_size: cfg.risk_max_order_size,
+        max_total_exposure: cfg.risk_max_total_exposure,
+        cooldown_ms: cfg.risk_cooldown_ms,
+        circuit_breaker_rejections: cfg.risk_circuit_breaker_rejections,
+    };
     let store = JsonlEventStore::new(&cfg.output_path).await?;
 
     let normalize_ctx = NormalizeContext {
@@ -676,7 +750,43 @@ async fn main() -> Result<()> {
                     .append(&StoredEvent::from_opportunity(&run_id, &opp))
                     .await?;
 
-                let executions = execution.on_opportunity(&opp, &execution_ctx).await?;
+                let risk_check_ts = domain::now_ms();
+                let risk_decision =
+                    risk_guard.evaluate(&risk_cfg, &opp, cfg.order_size, risk_check_ts);
+                let executions = match risk_decision {
+                    RiskDecision::Allow { order_size } => {
+                        debug!(
+                            event_name = "risk_order_approved",
+                            opportunity_id = %opp.opportunity_id,
+                            order_size = %order_size,
+                            "risk_order_approved"
+                        );
+                        execution.on_opportunity(&opp, &execution_ctx).await?
+                    }
+                    RiskDecision::Reject {
+                        code,
+                        reason,
+                        order_size,
+                    } => {
+                        stats.risk_rejections += 1;
+                        warn!(
+                            event_name = "risk_order_rejected",
+                            opportunity_id = %opp.opportunity_id,
+                            market_id = %opp.market_id,
+                            order_size = %order_size,
+                            error_code = code,
+                            reason = %reason,
+                            "risk_order_rejected"
+                        );
+                        vec![build_risk_rejection_event(
+                            &opp,
+                            order_size,
+                            code,
+                            risk_check_ts,
+                        )]
+                    }
+                };
+                risk_guard.on_execution_outcome(&executions);
                 for exec in executions {
                     stats.execution_events += 1;
                     if cfg.emit_business_logs {
@@ -739,9 +849,12 @@ async fn main() -> Result<()> {
         market_events = stats.market_events,
         opportunities = stats.opportunities,
         execution_events = stats.execution_events,
+        risk_rejections = stats.risk_rejections,
         data_integrity_errors = stats.data_integrity_errors,
         data_integrity_schema_errors = stats.data_integrity_schema_errors,
         data_integrity_invariant_errors = stats.data_integrity_invariant_errors,
+        risk_total_exposure = %risk_guard.total_exposure(),
+        risk_consecutive_rejections = risk_guard.consecutive_rejections(),
         degraded_mode = health.degraded,
         persisted_events = replay.len(),
         event_name = "process_terminating",
@@ -749,11 +862,13 @@ async fn main() -> Result<()> {
     );
 
     println!(
-        "Run finished. run_id={run_id} raw={} market={} opp={} exec={} data_integrity={} persisted={} output={}",
+        "Run finished. run_id={run_id} raw={} market={} opp={} exec={} risk_reject={} exposure={} data_integrity={} persisted={} output={}",
         stats.raw_messages,
         stats.market_events,
         stats.opportunities,
         stats.execution_events,
+        stats.risk_rejections,
+        risk_guard.total_exposure(),
         stats.data_integrity_errors,
         replay.len(),
         cfg.output_path
@@ -765,7 +880,7 @@ async fn main() -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use domain::{DataSource, EventType, MarketEvent, ReplayQuery};
+    use domain::{DataSource, EventType, ExecutionStatus, MarketEvent, ReplayQuery};
 
     #[test]
     fn resolve_market_from_records_extracts_token_ids() {
@@ -808,7 +923,7 @@ mod tests {
             .await
             .expect("store should be created");
         let mut state_store = MarketStateStore::new();
-        let mut strategy = StrategyEngine::from_builtin_ids(&["placeholder_v1".to_string()], 1)
+        let mut strategy = StrategyEngine::from_builtin_ids(&["placeholder_v1".to_string()], 1, 0)
             .expect("strategy engine should be created");
         let mut execution = PaperExecutionEngine::new(0, Decimal::new(10, 0));
 
@@ -818,9 +933,9 @@ mod tests {
             source: DataSource::Ws,
             market_id: "market-1".to_string(),
             outcome_id: Some("yes".to_string()),
-            best_bid: Some(Decimal::new(55, 2)),
-            best_ask: Some(Decimal::new(50, 2)),
-            last_trade: Some(Decimal::new(52, 2)),
+            best_bid: Some(Decimal::new(50, 2)),
+            best_ask: Some(Decimal::new(51, 2)),
+            last_trade: Some(Decimal::new(50, 2)),
             bid_size: Some(Decimal::new(10, 0)),
             ask_size: Some(Decimal::new(10, 0)),
             book_bids: vec![],
@@ -901,6 +1016,153 @@ mod tests {
         assert!(
             execution_count >= 1,
             "replay must contain execution timeline events"
+        );
+
+        let _ = tokio::fs::remove_file(&output_path).await;
+    }
+
+    #[tokio::test]
+    async fn risk_guard_pass_and_reject_paths_are_persisted() {
+        let run_id = format!("run-{}", Uuid::new_v4());
+        let mut output_path = std::env::temp_dir();
+        output_path.push(format!("ab016_risk_guard_{run_id}.jsonl"));
+
+        let store = JsonlEventStore::new(&output_path)
+            .await
+            .expect("store should be created");
+        let mut state_store = MarketStateStore::new();
+        let mut strategy = StrategyEngine::from_builtin_ids(&["book_edge_v1".to_string()], 1, 0)
+            .expect("strategy engine should be created");
+        let mut execution = PaperExecutionEngine::new(0, Decimal::new(10, 0));
+        let mut risk_guard = RiskGuard::new();
+        let reject_cfg = RiskGuardConfig {
+            max_order_size: Decimal::new(5, 0),
+            max_total_exposure: Decimal::new(500, 0),
+            cooldown_ms: 0,
+            circuit_breaker_rejections: 10,
+        };
+        let allow_cfg = RiskGuardConfig {
+            max_order_size: Decimal::new(50, 0),
+            max_total_exposure: Decimal::new(500, 0),
+            cooldown_ms: 0,
+            circuit_breaker_rejections: 10,
+        };
+
+        let market_event = MarketEvent {
+            event_id: "risk-market-1".to_string(),
+            run_id: run_id.clone(),
+            source: DataSource::Ws,
+            market_id: "market-1".to_string(),
+            outcome_id: Some("yes".to_string()),
+            best_bid: Some(Decimal::new(50, 2)),
+            best_ask: Some(Decimal::new(55, 2)),
+            last_trade: Some(Decimal::new(52, 2)),
+            bid_size: Some(Decimal::new(20, 0)),
+            ask_size: Some(Decimal::new(10, 0)),
+            book_bids: vec![],
+            book_asks: vec![],
+            source_seq: Some(1),
+            recovery_applied: false,
+            ts_event_ms: domain::now_ms(),
+            ts_ingest_ms: domain::now_ms(),
+        };
+
+        store
+            .append(&StoredEvent::from_market(&run_id, &market_event))
+            .await
+            .expect("market event should be persisted");
+
+        let hydrated = state_store.apply_event(&market_event);
+        let opportunities = strategy
+            .on_market_event(
+                &hydrated,
+                &StrategyContext {
+                    run_id: run_id.clone(),
+                },
+            )
+            .expect("strategy should emit opportunities");
+        assert_eq!(opportunities.len(), 1);
+        let opp = opportunities[0].clone();
+
+        store
+            .append(&StoredEvent::from_opportunity(&run_id, &opp))
+            .await
+            .expect("opportunity should be persisted");
+
+        let reject_ts = domain::now_ms();
+        let rejected = match risk_guard.evaluate(&reject_cfg, &opp, Decimal::new(10, 0), reject_ts)
+        {
+            RiskDecision::Reject {
+                code, order_size, ..
+            } => build_risk_rejection_event(&opp, order_size, code, reject_ts),
+            RiskDecision::Allow { .. } => panic!("risk guard should reject oversized order"),
+        };
+        assert_eq!(rejected.status, ExecutionStatus::Rejected);
+        assert_eq!(rejected.error_code.as_deref(), Some("RISK_MAX_ORDER_SIZE"));
+        risk_guard.on_execution_outcome(std::slice::from_ref(&rejected));
+        store
+            .append(&StoredEvent::from_execution(&run_id, &rejected))
+            .await
+            .expect("risk rejection event should be persisted");
+
+        let allowed =
+            match risk_guard.evaluate(&allow_cfg, &opp, Decimal::new(10, 0), reject_ts + 1_000) {
+                RiskDecision::Allow { .. } => execution
+                    .on_opportunity(
+                        &opp,
+                        &ExecutionContext {
+                            run_id: run_id.clone(),
+                        },
+                    )
+                    .await
+                    .expect("execution should run on allowed opportunity"),
+                RiskDecision::Reject { code, .. } => {
+                    panic!("risk guard should allow this order but rejected with {code}")
+                }
+            };
+        assert!(
+            !allowed.is_empty(),
+            "allowed path should emit execution events"
+        );
+        risk_guard.on_execution_outcome(&allowed);
+        for exec in &allowed {
+            store
+                .append(&StoredEvent::from_execution(&run_id, exec))
+                .await
+                .expect("execution events should be persisted");
+        }
+
+        store.flush(1_000).await.expect("flush should succeed");
+        let replay = store
+            .load_range(ReplayQuery {
+                run_id: run_id.clone(),
+                start_ts_ms: None,
+                end_ts_ms: None,
+            })
+            .await
+            .expect("replay should load");
+
+        let execution_events: Vec<domain::ExecutionEvent> = replay
+            .iter()
+            .filter(|event| matches!(event.event_type, EventType::Execution))
+            .map(|event| {
+                serde_json::from_value(event.payload.clone())
+                    .expect("execution payload should deserialize")
+            })
+            .collect();
+        let risk_rejected_count = execution_events
+            .iter()
+            .filter(|exec| exec.error_code.as_deref() == Some("RISK_MAX_ORDER_SIZE"))
+            .count();
+        let accepted_count = execution_events
+            .iter()
+            .filter(|exec| exec.status == ExecutionStatus::Accepted)
+            .count();
+
+        assert_eq!(risk_rejected_count, 1);
+        assert!(
+            accepted_count >= 1,
+            "allowed branch should produce accepted execution event"
         );
 
         let _ = tokio::fs::remove_file(&output_path).await;

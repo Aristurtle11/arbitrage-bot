@@ -102,7 +102,7 @@ RUST_LOG="$RUST_LOG_LEVEL" cargo run -p app -- \
   --heartbeat-interval-ms "$HEARTBEAT_INTERVAL_MS" \
   --emit-business-logs \
   --min-edge-bps -10000 \
-  --strategies placeholder_v1 \
+  --strategies book_edge_v1 \
   --output "$OUTPUT_PATH" \
   >"$LOG_PATH" 2>&1
 

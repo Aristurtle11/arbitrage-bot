@@ -4,7 +4,7 @@
 - version: 0.2
 - status: draft
 - owner: dzc
-- updated_at: 2026-02-14
+- updated_at: 2026-02-15
 - source_of_truth: `docs/INTERFACE_SPEC.md`
 
 ## 1. Goal
@@ -19,6 +19,7 @@
 | `RateLimitError` | 上游限流 | YES | 退避重试，降低请求频率 |
 | `DataIntegrityError` | 数据字段非法或不一致 | NO | 丢弃消息并告警 |
 | `StrategyError` | 策略执行异常 | NO | 跳过该事件，保留主流程 |
+| `RiskLimitError` | 执行前风控拒单（阈值超限/冷却/熔断） | NO | 拒绝订单并记录机器码 |
 | `ExecutionError` | 模拟执行失败 | LIMITED | 按错误码执行固定动作 |
 | `StorageError` | 持久化读写异常 | YES | 限次重试，失败升级 |
 | `InternalError` | 未预期程序错误 | NO | 标记 fatal，触发退出 |
@@ -44,6 +45,11 @@
 | --- | --- | --- | --- | --- |
 | `StrategyError` | `STRATEGY_INVALID_INPUT` | S1 | 0 | 丢弃事件，继续主流程 |
 | `StrategyError` | `STRATEGY_PANIC_GUARD` | S2 | 0 | 隔离该策略实例并告警 |
+| `RiskLimitError` | `RISK_INVALID_ORDER_SIZE` | S1 | 0 | 拒绝订单并记录 |
+| `RiskLimitError` | `RISK_MAX_ORDER_SIZE` | S1 | 0 | 拒绝订单并记录 |
+| `RiskLimitError` | `RISK_MAX_TOTAL_EXPOSURE` | S1 | 0 | 拒绝订单并记录 |
+| `RiskLimitError` | `RISK_COOLDOWN_ACTIVE` | S1 | 0 | 拒绝订单并记录 |
+| `RiskLimitError` | `RISK_CIRCUIT_OPEN` | S1 | 0 | 暂停新订单并记录 |
 | `ExecutionError` | `EXECUTION_INVALID_ORDER` | S1 | 0 | 拒绝订单并记录 |
 | `ExecutionError` | `EXECUTION_TIMEOUT` | S2 | 1 | 重试 1 次，失败后拒绝 |
 | `ExecutionError` | `EXECUTION_STORE_UNAVAILABLE` | S2 | 2 | 重试 2 次，失败后进入 degraded |
@@ -64,4 +70,4 @@
 
 ## 7. Post-MVP Extension Rules
 - 新错误类别 MUST 同步更新本文件和 `docs/OBSERVABILITY_SPEC.md`。
-- 引入 live trading 前 MUST 增加风控错误分类（如 `RiskLimitError`）。
+- 引入 live trading 前 MUST 细化风控错误分类（账户余额、保证金、仓位集中度等）。

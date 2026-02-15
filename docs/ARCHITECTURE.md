@@ -41,7 +41,10 @@ MVP 的重点是可追踪、可测试、可扩展，不是策略收益最大化�
                                 Strategy Engine
                                       |
                                       v
-                               Opportunity Bus
+                                Opportunity Bus
+                                      |
+                                      v
+                                  Risk Guard
                                       |
                                       v
                              Paper Execution Engine
@@ -61,6 +64,7 @@ MVP 的重点是可追踪、可测试、可扩展，不是策略收益最大化�
 | Normalizer | 统一不同来源消息格式 | OrderedRawMessage | `MarketEvent` |
 | MarketState Store | 聚合快照与增量消息，维护最新盘口状态 | `MarketEvent` | Hydrated `MarketEvent` |
 | Strategy Engine | 运行策略接口并生成机会事件 | Hydrated `MarketEvent` | `OpportunityEvent` |
+| Risk Guard | 执行前风险裁决（单笔上限、总敞口、冷却、熔断） | `OpportunityEvent` + runtime risk config | allow/reject decision + reason code |
 | Paper Execution Engine | 模拟订单与成交状态机 | `OpportunityEvent` | `ExecutionEvent` |
 | Event Store | 持久化事件与回放索引 | Domain events | Query / replay stream |
 | Observability Layer | 输出日志与最小指标 | Runtime signals | Logs / metrics |
@@ -74,6 +78,7 @@ MVP 的重点是可追踪、可测试、可扩展，不是策略收益最大化�
 - WS 断线: 进入 reconnect backoff；恢复后触发 REST 补全窗口。
 - REST 超时: 按可重试策略重试；超过阈值后标记降级运行。
 - 数据异常: 丢弃非法事件并记录 `data_integrity_error`。
+- 风控拒单: 触发 `risk_order_rejected` 并落盘 `ExecutionEvent(status=rejected,error_code=RISK_*)`。
 - 存储异常: 触发 `execution_persist_failed`，根据级别选择重试或中止。
 
 ## 7. Recovery Consistency Contract (MVP)

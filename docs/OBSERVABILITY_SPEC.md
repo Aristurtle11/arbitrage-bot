@@ -41,6 +41,7 @@ MVP 以结构化日志为核心，指标为最小集合。
 - `dedup_dropped`
 - `gap_unresolved`
 - `opportunity_emitted`
+- `risk_order_rejected`
 - `paper_order_submitted`
 - `paper_order_updated`
 - `event_persisted`
@@ -57,6 +58,7 @@ MVP 以结构化日志为核心，指标为最小集合。
 | --- | --- | --- |
 | `arb_market_events_total` | counter | 归一化行情事件数量 |
 | `arb_opportunities_total` | counter | 机会输出数量 |
+| `arb_risk_rejections_total` | counter | 风控拒单数量（按 `RISK_*` 码分组） |
 | `arb_execution_events_total` | counter | 执行事件数量 |
 | `arb_errors_total` | counter | 按错误类型计数 |
 | `arb_ws_reconnect_total` | counter | WS 重连次数 |
@@ -66,6 +68,7 @@ MVP 以结构化日志为核心，指标为最小集合。
 - 心跳日志：每 `heartbeat_interval_ms` 输出一次 `process_heartbeat`。
 - 心跳 MUST 包含：
   - 最近 1 分钟事件吞吐（`raw_messages_1m`、`market_events_1m`）
+  - 风控拒单累计计数（`risk_rejections`）
   - 当前 degraded 状态（`degraded_mode`）
   - 队列积压长度（`pipeline_backlog`）
 

@@ -67,6 +67,14 @@
 | `inputs` | map | 核心输入快照 |
 | `ts_decision_ms` | `TsMs` | 决策时间 |
 
+`inputs` 在策略 v1（`book_edge_v1`）中 SHOULD 包含以下可执行子字段：
+- `signal.side`
+- `signal.entry_price`
+- `signal.target_price`
+- `signal.edge_after_fee_bps`
+- `signal.suggested_size`
+- `signal.ttl_ms`
+
 ### 4.3 SimOrderIntent
 | Field | Type | Description |
 | --- | --- | --- |
@@ -91,7 +99,7 @@
 | `avg_fill_price` | `Price?` | 平均成交价 |
 | `fee` | Decimal | 手续费（模拟） |
 | `pnl_estimate` | Decimal | 估算盈亏 |
-| `error_code` | string? | 失败码 |
+| `error_code` | string? | 失败码（例如 `EXECUTION_*` 或 `RISK_*`） |
 | `ts_execution_ms` | `TsMs` | 执行时间 |
 
 ### 4.5 StoredEvent

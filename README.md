@@ -31,7 +31,7 @@ chmod +x scripts/*.sh
 ./scripts/doc-audit.sh
 
 # 4) 运行最小端到端流程（mock -> strategy -> paper execution -> storage）
-cargo run -p app -- --max-events 20 --event-delay-ms 20 --min-edge-bps 5 --strategies placeholder_v1 --output data/events.jsonl
+cargo run -p app -- --max-events 20 --event-delay-ms 20 --min-edge-bps 5 --strategies book_edge_v1 --output data/events.jsonl
 
 # 5) 打开 debug 日志（可选，排障用）
 RUST_LOG=debug cargo run -p app -- --max-events 10 --event-delay-ms 10
@@ -64,33 +64,44 @@ RUST_LOG=info cargo run -p app -- \
 # 9) 按市场 slug 自动解析并订阅全部 outcome token（更易读）
 RUST_LOG=info cargo run -p app -- \
   --source polymarket \
-  --strategies placeholder_v1 \
+  --strategies book_edge_v1 \
   --market-slug will-trump-deport-less-than-250000 \
   --max-events 10 \
   --output data/events_polymarket_slug.jsonl
 
-# 10) 校验 app 解析结果与官方 WS 是否同步（hash + 字段级）
+# 10) 演示 AB-016 风控守卫（单笔上限/总敞口/冷却/熔断）
+RUST_LOG=info cargo run -p app -- \
+  --source mock \
+  --strategies book_edge_v1 \
+  --max-events 30 \
+  --risk-max-order-size 5 \
+  --risk-max-total-exposure 100 \
+  --risk-cooldown-ms 0 \
+  --risk-circuit-breaker-rejections 5 \
+  --output data/events_risk_guard.jsonl
+
+# 11) 校验 app 解析结果与官方 WS 是否同步（hash + 字段级）
 scripts/verify-ws-sync.sh \
   --token-id <token_id> \
   --duration-sec 20
 
-# 11) 校验官方 WS 与 REST 的 top-of-book 是否在时间窗内一致
+# 12) 校验官方 WS 与 REST 的 top-of-book 是否在时间窗内一致
 scripts/verify-top-of-book.sh \
   --token-id <token_id> \
   --duration-sec 20
 
-# 12) 一键执行数据正确性闸门（推荐）
+# 13) 一键执行数据正确性闸门（推荐）
 scripts/verify-data-gate.sh \
   --token-id <token_id> \
   --duration-sec 20
 
-# 13) 一键执行 MVP 运行烟雾检查（lifecycle + heartbeat + execution）
+# 14) 一键执行 MVP 运行烟雾检查（lifecycle + heartbeat + execution）
 scripts/verify-mvp-smoke.sh
 
-# 14) 基于事件文件输出交易行为摘要（不依赖控制台日志）
+# 15) 基于事件文件输出交易行为摘要（不依赖控制台日志）
 scripts/report-trade-activity.sh --input data/smoke_events.jsonl
 
-# 15) 手动执行 App 边界守卫检查
+# 16) 手动执行 App 边界守卫检查
 scripts/check-app-boundary.sh
 ```
 
@@ -100,7 +111,8 @@ scripts/check-app-boundary.sh
 - Event output: `data/events.jsonl`
 - Real endpoint adapter: Polymarket public WS + REST fallback
 - Slug helper: `--market-slug` 可自动解析 market 的全部 outcome token ids
-- Strategy plugins: `--strategies` 可按 ID 启用策略（当前内置 `placeholder_v1`）
+- Strategy plugins: `--strategies` 可按 ID 启用策略（当前内置 `book_edge_v1`，并兼容 `placeholder_v1` 作为别名）
+- Risk guard (AB-016): 执行前强制校验 `--risk-max-order-size`、`--risk-max-total-exposure`、`--risk-cooldown-ms`、`--risk-circuit-breaker-rejections`，拒绝时写入 `RISK_*` 错误码
 - Paper execution: 产出 `accepted` + 终态（`partial_fill/filled/cancelled/rejected`）执行事件，便于回放重建时间线
 - Data gate: `verify-data-gate.sh` 可一键执行 AB-013 核心校验
 - Observability baseline: 支持 `process_heartbeat`、`degraded_mode_entered/exited`、`process_terminating` 结构化事件

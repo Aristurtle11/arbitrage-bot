@@ -42,6 +42,17 @@ process_stages:
       - Local runbook and smoke checks are available
 
   - id: PS-4
+    name: Strategy-to-Execution Readiness
+    status: in_progress
+    objective: 从占位策略过渡到可交易闭环（真实机会检测、最小风控、贴近真实执行、外置交易行为观测）。
+    items: [AB-015, AB-016, AB-017, AB-018]
+    stage_exit_criteria:
+      - Real strategy emits actionable opportunities on public market data
+      - Risk guard blocks invalid/high-risk intents with explicit reason codes
+      - Paper execution reflects book-driven fills/partial-fills/timeouts deterministically
+      - External activity report can summarize execution behavior without console log dependency
+
+  - id: PS-5
     name: Cloud Ops Readiness
     status: pending
     objective: 使用现成监控栈完成云端运营可观测性（近 live 阶段再完成）。
@@ -50,7 +61,7 @@ process_stages:
       - Runtime and PnL metrics are externally scrapeable
       - Alerting and cloud incident runbook are in place
 
-  - id: PS-5
+  - id: PS-6
     name: Governance Evolution
     status: pending
     objective: 持续保持分形治理与文档演进纪律。
@@ -229,6 +240,78 @@ items:
     dod:
       - Log fields documented
       - Smoke test script for basic runtime checks
+
+  - id: AB-015
+    title: Implement strategy v1 with actionable opportunity fields
+    priority: P0
+    status: done
+    type: feature
+    dependencies: [AB-013, AB-005]
+    scope:
+      - Replace placeholder-only signal path with real market-driven opportunity logic
+      - Emit execution-ready fields (entry/target/edge-after-fee/suggested-size/ttl)
+      - Keep strategy module plug-in compatible with existing StrategyEngine
+    acceptance_criteria:
+      - Real Polymarket public data can produce non-placeholder opportunity events
+      - Opportunity payload includes fields required by execution and risk modules
+      - Strategy behavior is deterministic under replayed identical market input
+    dod:
+      - Strategy unit tests for positive/negative/no-op paths
+      - Integration test from MarketEvent to actionable OpportunityEvent
+
+  - id: AB-016
+    title: Add risk guard v1 before execution
+    priority: P0
+    status: done
+    type: reliability
+    dependencies: [AB-015]
+    scope:
+      - Add pre-execution risk checks (max single order size, total exposure cap, cooldown, circuit breaker)
+      - Emit explicit reject reason code for blocked opportunities/orders
+      - Keep risk rules configurable without expanding app runtime boundary
+    acceptance_criteria:
+      - Risk violations block execution with machine-readable reason codes
+      - Normal opportunities pass without behavior regression
+      - Risk decisions are replayable from persisted event stream
+    dod:
+      - Unit tests for each risk rule and reason code
+      - Integration test covering pass/reject branches
+
+  - id: AB-017
+    title: Upgrade paper execution to book-driven simulation
+    priority: P0
+    status: todo
+    type: feature
+    dependencies: [AB-016]
+    scope:
+      - Replace fixed-confidence execution result path with book-aware fill simulation
+      - Support partial fill, timeout/cancel, and deterministic fill timeline reconstruction
+      - Preserve deterministic execution_event_id contract for replay
+    acceptance_criteria:
+      - Fill outcomes vary with market state and order intent, not fixed placeholder mapping
+      - Identical replay input yields identical execution output sequence
+      - Execution events remain persistable/queryable under current EventStore contract
+    dod:
+      - State-machine unit tests for fill/partial/timeout branches
+      - Integration replay determinism test
+
+  - id: AB-018
+    title: Externalize trade activity observability baseline
+    priority: P1
+    status: todo
+    type: reliability
+    dependencies: [AB-017]
+    scope:
+      - Build external event-report scripts for order lifecycle, fill ratio, reject ratio, pnl summary
+      - Ensure report generation depends on EventStore outputs, not high-frequency runtime logs
+      - Add runbook guidance for local/CI activity report checks
+    acceptance_criteria:
+      - Activity summary can be generated from JSONL without app debug logs
+      - Report includes at least execution status breakdown and pnl estimate aggregates
+      - Usage path is documented in README or dedicated runbook
+    dod:
+      - Script-level smoke check on sample event file
+      - Documentation updated with command examples
 
   - id: AB-014
     title: Add cloud observability baseline (near-live stage)

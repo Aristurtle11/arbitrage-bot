@@ -5,4 +5,5 @@
 
 | 成员 | 地位 | 功能 |
 | --- | --- | --- |
-| [main.rs](main.rs) | 进程入口 | 支持 mock/polymarket source 切换、`--market-slug` 自动解析 token ids、`--strategies` 启用策略插件，接入 `MarketStateStore` 串联策略/执行/存储；默认低噪音日志，业务高频日志需显式 `--emit-business-logs` |
+| [main.rs](main.rs) | 进程入口 | 支持 mock/polymarket source 切换、`--market-slug` 自动解析 token ids、`--strategies` 启用策略插件（默认 `book_edge_v1`），接入 `MarketStateStore`、`RiskGuard` 串联策略/执行/存储；默认低噪音日志，业务高频日志需显式 `--emit-business-logs` |
+| [risk_guard.rs](risk_guard.rs) | 风控守卫 | 提供执行前风险判定（单笔上限、总敞口、冷却窗口、熔断阈值）与拒单执行事件构造，输出机器可读 `RISK_*` 原因码 |

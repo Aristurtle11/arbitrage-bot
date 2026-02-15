@@ -164,7 +164,11 @@ impl StrategyEngine {
         Ok(Self { strategies })
     }
 
-    pub fn from_builtin_ids(ids: &[String], min_edge_bps: i64) -> Result<Self, StrategyError> {
+    pub fn from_builtin_ids(
+        ids: &[String],
+        min_edge_bps: i64,
+        fee_bps: i64,
+    ) -> Result<Self, StrategyError> {
         if ids.is_empty() {
             return Err(StrategyError::InvalidInput(
                 "strategy list must not be empty".to_string(),
@@ -180,7 +184,7 @@ impl StrategyEngine {
                 ));
             }
 
-            let plugin = build_builtin_strategy(strategy_id, min_edge_bps)?;
+            let plugin = build_builtin_strategy(strategy_id, min_edge_bps, fee_bps)?;
             registered.push(RegisteredStrategy::new(strategy_id.to_string(), plugin)?);
         }
 
@@ -218,17 +222,21 @@ impl Strategy for StrategyEngine {
     }
 }
 
-pub struct PlaceholderStrategy {
+pub struct BookEdgeStrategy {
     strategy_id: String,
     min_edge_bps: i64,
+    fee_bps: i64,
+    default_ttl_ms: u64,
     next_id: u64,
 }
 
-impl PlaceholderStrategy {
-    pub fn new(strategy_id: impl Into<String>, min_edge_bps: i64) -> Self {
+impl BookEdgeStrategy {
+    pub fn new(strategy_id: impl Into<String>, min_edge_bps: i64, fee_bps: i64) -> Self {
         Self {
             strategy_id: strategy_id.into(),
             min_edge_bps,
+            fee_bps,
+            default_ttl_ms: 3_000,
             next_id: 1,
         }
     }
@@ -240,7 +248,7 @@ impl PlaceholderStrategy {
     }
 }
 
-impl Strategy for PlaceholderStrategy {
+impl Strategy for BookEdgeStrategy {
     fn on_market_event(
         &mut self,
         event: &MarketEvent,
@@ -253,18 +261,66 @@ impl Strategy for PlaceholderStrategy {
             StrategyError::InvalidInput("best_ask missing for strategy decision".to_string())
         })?;
 
-        if ask <= Decimal::ZERO {
+        if bid <= Decimal::ZERO || ask <= Decimal::ZERO {
             return Err(StrategyError::InvalidInput(
-                "best_ask must be positive".to_string(),
+                "best_bid and best_ask must be positive".to_string(),
             ));
         }
 
-        let edge = ((bid - ask) / ask) * Decimal::new(10_000, 0);
-        let edge_bps = edge.round_dp(0).to_i64().unwrap_or(0);
+        if ask <= bid {
+            return Err(StrategyError::InvalidInput(
+                "best_ask must be greater than best_bid".to_string(),
+            ));
+        }
+
+        let spread = ask - bid;
+        let mid = (bid + ask) / Decimal::new(2, 0);
         let spread_bps = (((ask - bid) / ask) * Decimal::new(10_000, 0))
             .round_dp(0)
             .to_i64()
             .unwrap_or(0);
+        let bid_size = event.bid_size.unwrap_or(Decimal::new(1, 0));
+        let ask_size = event.ask_size.unwrap_or(Decimal::new(1, 0));
+        let total_size = bid_size + ask_size;
+        let imbalance = if total_size > Decimal::ZERO {
+            (bid_size - ask_size) / total_size
+        } else {
+            Decimal::ZERO
+        };
+        let side = if imbalance >= Decimal::ZERO {
+            "buy"
+        } else {
+            "sell"
+        };
+        let entry_price = if side == "buy" { bid } else { ask };
+        let target_price = mid;
+        let gross_edge_bps_decimal = if side == "buy" {
+            ((target_price - entry_price) / entry_price) * Decimal::new(10_000, 0)
+        } else {
+            ((entry_price - target_price) / entry_price) * Decimal::new(10_000, 0)
+        };
+        let edge_after_fee_bps_decimal = gross_edge_bps_decimal - Decimal::from(self.fee_bps);
+        let edge_bps = edge_after_fee_bps_decimal.round_dp(0).to_i64().unwrap_or(0);
+
+        let liquidity = bid_size.min(ask_size);
+        let suggested_size = (liquidity * Decimal::new(25, 2))
+            .max(Decimal::new(1, 1))
+            .min(Decimal::new(100, 0));
+        let imbalance_abs = if imbalance < Decimal::ZERO {
+            -imbalance
+        } else {
+            imbalance
+        };
+        let spread_component = (Decimal::from(spread_bps).max(Decimal::ZERO)
+            / Decimal::new(1_000, 0))
+        .min(Decimal::new(20, 2));
+        let imbalance_component = (imbalance_abs * Decimal::new(25, 2)).min(Decimal::new(25, 2));
+        let liquidity_component = (liquidity / Decimal::new(200, 0)).min(Decimal::new(10, 2));
+        let mut confidence =
+            Decimal::new(60, 2) + spread_component + imbalance_component + liquidity_component;
+        if confidence > Decimal::new(95, 2) {
+            confidence = Decimal::new(95, 2);
+        }
 
         debug!(
             event_id = %event.event_id,
@@ -274,8 +330,11 @@ impl Strategy for PlaceholderStrategy {
             ts_event_ms = event.ts_event_ms,
             best_bid = %bid,
             best_ask = %ask,
+            spread = %spread,
             edge_bps,
             spread_bps,
+            side = %side,
+            confidence = %confidence,
             "strategy evaluated market event"
         );
 
@@ -289,18 +348,41 @@ impl Strategy for PlaceholderStrategy {
             strategy_id: self.strategy_id.clone(),
             market_id: event.market_id.clone(),
             edge_bps,
-            confidence: Decimal::new(75, 2),
-            reason: format!("edge {edge_bps} bps >= threshold {}", self.min_edge_bps),
+            confidence,
+            reason: format!(
+                "book-edge side={side} edge_after_fee={edge_bps}bps spread={spread_bps}bps threshold={}",
+                self.min_edge_bps
+            ),
             inputs: serde_json::json!({
                 "event_id": event.event_id,
                 "run_id": event.run_id,
                 "market_id": event.market_id,
                 "ts_event_ms": event.ts_event_ms,
-                "best_bid": bid,
-                "best_ask": ask,
-                "spread_bps": spread_bps,
-                "min_edge_bps": self.min_edge_bps,
                 "source_seq": event.source_seq,
+                "strategy_version": "book_edge_v1",
+                "market_snapshot": {
+                    "best_bid": bid,
+                    "best_ask": ask,
+                    "mid_price": mid,
+                    "spread": spread,
+                    "spread_bps": spread_bps,
+                    "bid_size": bid_size,
+                    "ask_size": ask_size,
+                    "imbalance": imbalance,
+                },
+                "signal": {
+                    "side": side,
+                    "entry_price": entry_price,
+                    "target_price": target_price,
+                    "gross_edge_bps": gross_edge_bps_decimal.round_dp(0).to_i64().unwrap_or(0),
+                    "edge_after_fee_bps": edge_bps,
+                    "suggested_size": suggested_size,
+                    "ttl_ms": self.default_ttl_ms,
+                },
+                "strategy_params": {
+                    "min_edge_bps": self.min_edge_bps,
+                    "fee_bps": self.fee_bps,
+                },
             }),
             ts_decision_ms: now_ms(),
         };
@@ -312,11 +394,13 @@ impl Strategy for PlaceholderStrategy {
 pub fn build_builtin_strategy(
     strategy_id: &str,
     min_edge_bps: i64,
+    fee_bps: i64,
 ) -> Result<BoxedStrategy, StrategyError> {
     match strategy_id {
-        "placeholder_v1" => Ok(Box::new(PlaceholderStrategy::new(
+        "placeholder_v1" | "book_edge_v1" => Ok(Box::new(BookEdgeStrategy::new(
             strategy_id.to_string(),
             min_edge_bps,
+            fee_bps,
         ))),
         _ => Err(StrategyError::InvalidInput(format!(
             "unknown built-in strategy id: {strategy_id}"
@@ -355,18 +439,18 @@ mod tests {
 
     #[test]
     fn emits_opportunity_on_positive_edge() {
-        let mut strategy = PlaceholderStrategy::new("placeholder_v1", 1);
+        let mut strategy = BookEdgeStrategy::new("placeholder_v1", 1, 0);
         let event = MarketEvent {
             event_id: "e1".to_string(),
             run_id: "run1".to_string(),
             source: DataSource::Ws,
             market_id: "m1".to_string(),
             outcome_id: None,
-            best_bid: Some(Decimal::new(55, 2)),
-            best_ask: Some(Decimal::new(50, 2)),
+            best_bid: Some(Decimal::new(50, 2)),
+            best_ask: Some(Decimal::new(51, 2)),
             last_trade: None,
-            bid_size: None,
-            ask_size: None,
+            bid_size: Some(Decimal::new(20, 0)),
+            ask_size: Some(Decimal::new(10, 0)),
             book_bids: vec![],
             book_asks: vec![],
             source_seq: Some(1),
@@ -387,6 +471,80 @@ mod tests {
         assert_eq!(out.len(), 1);
         assert_eq!(out[0].strategy_id, "placeholder_v1");
         assert!(out[0].opportunity_id.starts_with("placeholder_v1-opp-"));
+        assert!(out[0].edge_bps >= 1);
+        assert!(
+            out[0].inputs["signal"]["entry_price"].is_string(),
+            "entry_price should be persisted as decimal string"
+        );
+    }
+
+    #[test]
+    fn no_op_when_edge_below_threshold() {
+        let mut strategy = BookEdgeStrategy::new("placeholder_v1", 500, 0);
+        let event = MarketEvent {
+            event_id: "e2".to_string(),
+            run_id: "run1".to_string(),
+            source: DataSource::Ws,
+            market_id: "m1".to_string(),
+            outcome_id: None,
+            best_bid: Some(Decimal::new(50, 2)),
+            best_ask: Some(Decimal::new(51, 2)),
+            last_trade: None,
+            bid_size: Some(Decimal::new(10, 0)),
+            ask_size: Some(Decimal::new(10, 0)),
+            book_bids: vec![],
+            book_asks: vec![],
+            source_seq: Some(2),
+            recovery_applied: false,
+            ts_event_ms: 2,
+            ts_ingest_ms: 3,
+        };
+
+        let out = strategy
+            .on_market_event(
+                &event,
+                &StrategyContext {
+                    run_id: "run1".to_string(),
+                },
+            )
+            .expect("strategy should succeed");
+
+        assert!(out.is_empty(), "high threshold should suppress opportunity");
+    }
+
+    #[test]
+    fn returns_error_on_invalid_crossed_book_input() {
+        let mut strategy = BookEdgeStrategy::new("placeholder_v1", 1, 0);
+        let event = MarketEvent {
+            event_id: "e3".to_string(),
+            run_id: "run1".to_string(),
+            source: DataSource::Ws,
+            market_id: "m1".to_string(),
+            outcome_id: None,
+            best_bid: Some(Decimal::new(52, 2)),
+            best_ask: Some(Decimal::new(51, 2)),
+            last_trade: None,
+            bid_size: Some(Decimal::new(10, 0)),
+            ask_size: Some(Decimal::new(10, 0)),
+            book_bids: vec![],
+            book_asks: vec![],
+            source_seq: Some(3),
+            recovery_applied: false,
+            ts_event_ms: 3,
+            ts_ingest_ms: 4,
+        };
+
+        let err = strategy
+            .on_market_event(
+                &event,
+                &StrategyContext {
+                    run_id: "run1".to_string(),
+                },
+            )
+            .expect_err("crossed book should fail");
+        assert!(err
+            .to_string()
+            .contains("best_ask must be greater than best_bid"));
     }
 
     #[test]
@@ -449,7 +607,7 @@ mod tests {
 
     #[test]
     fn strategy_engine_builds_from_builtin_ids() {
-        let mut engine = StrategyEngine::from_builtin_ids(&["placeholder_v1".to_string()], 1)
+        let mut engine = StrategyEngine::from_builtin_ids(&["placeholder_v1".to_string()], 1, 0)
             .expect("strategy engine should build");
         let event = MarketEvent {
             event_id: "e1".to_string(),
@@ -457,11 +615,11 @@ mod tests {
             source: DataSource::Ws,
             market_id: "m1".to_string(),
             outcome_id: None,
-            best_bid: Some(Decimal::new(55, 2)),
-            best_ask: Some(Decimal::new(50, 2)),
+            best_bid: Some(Decimal::new(50, 2)),
+            best_ask: Some(Decimal::new(51, 2)),
             last_trade: None,
-            bid_size: None,
-            ask_size: None,
+            bid_size: Some(Decimal::new(15, 0)),
+            ask_size: Some(Decimal::new(20, 0)),
             book_bids: vec![],
             book_asks: vec![],
             source_seq: Some(1),
@@ -485,7 +643,7 @@ mod tests {
 
     #[test]
     fn strategy_engine_rejects_unknown_builtin_id() {
-        let err = match StrategyEngine::from_builtin_ids(&["unknown_v1".to_string()], 1) {
+        let err = match StrategyEngine::from_builtin_ids(&["unknown_v1".to_string()], 1, 0) {
             Ok(_) => panic!("unknown strategy id should fail"),
             Err(err) => err,
         };

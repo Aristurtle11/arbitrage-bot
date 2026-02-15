@@ -5,4 +5,4 @@
 
 | 成员 | 地位 | 功能 |
 | --- | --- | --- |
-| [lib.rs](lib.rs) | 策略实现 | 提供 `MarketStateStore` 聚合行情状态（快照+增量）、可插拔 `StrategyEngine`（按策略 ID 构建）以及 `PlaceholderStrategy` 机会事件生成 |
+| [lib.rs](lib.rs) | 策略实现 | 提供 `MarketStateStore` 聚合行情状态（快照+增量）、可插拔 `StrategyEngine`（按策略 ID 构建）以及 `BookEdgeStrategy`（盘口驱动机会检测，输出 entry/target/size/ttl 等可执行字段） |

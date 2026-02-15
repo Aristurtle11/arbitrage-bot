@@ -18,6 +18,7 @@
 | `SnapshotClient` | 提供 REST 快照/补全数据 | Ingestion runtime |
 | `EventNormalizer` | 原始消息到 `MarketEvent` 的转换 | Strategy runtime |
 | `Strategy` | `MarketEvent` 到 `OpportunityEvent` 的决策接口 | Strategy engine |
+| `RiskGuard` (app-local) | `OpportunityEvent` 执行前风控裁决 | App orchestrator |
 | `ExecutionEngine` | `OpportunityEvent` 到 `ExecutionEvent` 的执行接口 | App orchestrator |
 | `EventStore` | 事件持久化与回放查询 | All runtimes |
 
@@ -45,6 +46,11 @@ pub trait Strategy {
         -> Result<Vec<OpportunityEvent>, StrategyError>;
 }
 
+pub trait RiskGuard {
+    fn evaluate(&mut self, opp: &OpportunityEvent, order_size: Decimal, now_ms: i64)
+        -> RiskDecision;
+}
+
 #[async_trait]
 pub trait ExecutionEngine {
     async fn on_opportunity(&mut self, opp: &OpportunityEvent, ctx: &ExecutionContext)
@@ -69,6 +75,7 @@ pub trait EventStore {
 - C6: 任意 `shutdown/flush` 超时 MUST 返回明确错误码并记录剩余积压量。
 - C7: `SnapshotClient.fetch_snapshot` 返回值 MUST 包含全量订单簿层级（`book_bids/book_asks`）与买一卖一字段。
 - C8: Strategy 输入流 SHOULD 经过 `MarketStateStore` 补全，使增量事件可回退到最近快照状态。
+- C9: `ExecutionEngine.on_opportunity` 调用前 MUST 经过 `RiskGuard`，拒绝分支 MUST 产出机器可读 `RISK_*` 原因码并可持久化回放。
 
 ## 5. Timeout and Retry Baseline
 | Interface | Timeout | Retry |

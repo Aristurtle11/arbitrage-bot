@@ -6,4 +6,4 @@
 | 成员 | 地位 | 功能 |
 | --- | --- | --- |
 | [Cargo.toml](Cargo.toml) | crate 配置 | 声明 app 依赖（含 slug 自动解析所需 HTTP 依赖） |
-| [src/INDEX.md](src/INDEX.md) | 源码索引 | main 入口、source/slug 解析、`MarketStateStore` 接入、paper 执行编排与可观测性最小基线（默认低噪音 + 可选业务日志） |
+| [src/INDEX.md](src/INDEX.md) | 源码索引 | main 入口、source/slug 解析、`MarketStateStore` + `RiskGuard` 接入、paper 执行编排与可观测性最小基线（默认低噪音 + 可选业务日志） |
