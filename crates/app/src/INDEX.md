@@ -5,4 +5,4 @@
 
 | 成员 | 地位 | 功能 |
 | --- | --- | --- |
-| [main.rs](main.rs) | 进程入口 | 支持 mock/polymarket source 切换、`--market-slug` 自动解析 token ids，接入 `MarketStateStore` 串联策略/执行/存储，并对 `data_integrity_error` 做分类计数与日志输出 |
+| [main.rs](main.rs) | 进程入口 | 支持 mock/polymarket source 切换、`--market-slug` 自动解析 token ids、`--strategies` 启用策略插件，接入 `MarketStateStore` 串联策略/执行/存储，并对 `data_integrity_error` 做分类计数与日志输出 |

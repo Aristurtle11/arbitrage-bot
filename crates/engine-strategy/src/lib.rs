@@ -127,6 +127,97 @@ impl MarketStateStore {
     }
 }
 
+pub type BoxedStrategy = Box<dyn Strategy + Send>;
+
+pub struct RegisteredStrategy {
+    strategy_id: String,
+    inner: BoxedStrategy,
+}
+
+impl RegisteredStrategy {
+    pub fn new(
+        strategy_id: impl Into<String>,
+        inner: BoxedStrategy,
+    ) -> Result<Self, StrategyError> {
+        let strategy_id = strategy_id.into();
+        if strategy_id.trim().is_empty() {
+            return Err(StrategyError::InvalidInput(
+                "strategy_id must not be empty".to_string(),
+            ));
+        }
+        Ok(Self { strategy_id, inner })
+    }
+}
+
+pub struct StrategyEngine {
+    strategies: Vec<RegisteredStrategy>,
+}
+
+impl StrategyEngine {
+    pub fn new(strategies: Vec<RegisteredStrategy>) -> Result<Self, StrategyError> {
+        if strategies.is_empty() {
+            return Err(StrategyError::InvalidInput(
+                "at least one strategy plugin is required".to_string(),
+            ));
+        }
+
+        Ok(Self { strategies })
+    }
+
+    pub fn from_builtin_ids(ids: &[String], min_edge_bps: i64) -> Result<Self, StrategyError> {
+        if ids.is_empty() {
+            return Err(StrategyError::InvalidInput(
+                "strategy list must not be empty".to_string(),
+            ));
+        }
+
+        let mut registered = Vec::with_capacity(ids.len());
+        for id in ids {
+            let strategy_id = id.trim();
+            if strategy_id.is_empty() {
+                return Err(StrategyError::InvalidInput(
+                    "strategy id must not be empty".to_string(),
+                ));
+            }
+
+            let plugin = build_builtin_strategy(strategy_id, min_edge_bps)?;
+            registered.push(RegisteredStrategy::new(strategy_id.to_string(), plugin)?);
+        }
+
+        Self::new(registered)
+    }
+
+    pub fn strategy_ids(&self) -> Vec<String> {
+        self.strategies
+            .iter()
+            .map(|registered| registered.strategy_id.clone())
+            .collect()
+    }
+}
+
+impl Strategy for StrategyEngine {
+    fn on_market_event(
+        &mut self,
+        event: &MarketEvent,
+        ctx: &StrategyContext,
+    ) -> Result<Vec<OpportunityEvent>, StrategyError> {
+        let mut opportunities = Vec::new();
+
+        for registered in &mut self.strategies {
+            let mut out = registered.inner.on_market_event(event, ctx)?;
+            debug!(
+                strategy_id = %registered.strategy_id,
+                emitted = out.len(),
+                event_id = %event.event_id,
+                "strategy plugin evaluated market event"
+            );
+            opportunities.append(&mut out);
+        }
+
+        Ok(opportunities)
+    }
+}
+
 pub struct PlaceholderStrategy {
     strategy_id: String,
     min_edge_bps: i64,
@@ -145,7 +236,7 @@ impl PlaceholderStrategy {
     fn next_opportunity_id(&mut self) -> String {
         let id = self.next_id;
         self.next_id += 1;
-        format!("opp-{id}")
+        format!("{}-opp-{id}", self.strategy_id)
     }
 }
 
@@ -170,12 +261,21 @@ impl Strategy for PlaceholderStrategy {
 
         let edge = ((bid - ask) / ask) * Decimal::new(10_000, 0);
         let edge_bps = edge.round_dp(0).to_i64().unwrap_or(0);
+        let spread_bps = (((ask - bid) / ask) * Decimal::new(10_000, 0))
+            .round_dp(0)
+            .to_i64()
+            .unwrap_or(0);
 
         debug!(
             event_id = %event.event_id,
+            strategy_id = %self.strategy_id,
+            run_id = %event.run_id,
+            market_id = %event.market_id,
+            ts_event_ms = event.ts_event_ms,
             best_bid = %bid,
             best_ask = %ask,
             edge_bps,
+            spread_bps,
             "strategy evaluated market event"
         );
 
@@ -193,8 +293,13 @@ impl Strategy for PlaceholderStrategy {
             reason: format!("edge {edge_bps} bps >= threshold {}", self.min_edge_bps),
             inputs: serde_json::json!({
                 "event_id": event.event_id,
+                "run_id": event.run_id,
+                "market_id": event.market_id,
+                "ts_event_ms": event.ts_event_ms,
                 "best_bid": bid,
                 "best_ask": ask,
+                "spread_bps": spread_bps,
+                "min_edge_bps": self.min_edge_bps,
                 "source_seq": event.source_seq,
             }),
             ts_decision_ms: now_ms(),
@@ -204,10 +309,49 @@ impl Strategy for PlaceholderStrategy {
     }
 }
 
+pub fn build_builtin_strategy(
+    strategy_id: &str,
+    min_edge_bps: i64,
+) -> Result<BoxedStrategy, StrategyError> {
+    match strategy_id {
+        "placeholder_v1" => Ok(Box::new(PlaceholderStrategy::new(
+            strategy_id.to_string(),
+            min_edge_bps,
+        ))),
+        _ => Err(StrategyError::InvalidInput(format!(
+            "unknown built-in strategy id: {strategy_id}"
+        ))),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use domain::{DataSource, MarketEvent};
+
+    struct FixedStrategy {
+        id: String,
+    }
+
+    impl Strategy for FixedStrategy {
+        fn on_market_event(
+            &mut self,
+            event: &MarketEvent,
+            _ctx: &StrategyContext,
+        ) -> Result<Vec<OpportunityEvent>, StrategyError> {
+            Ok(vec![OpportunityEvent {
+                opportunity_id: format!("{}-fixed", self.id),
+                run_id: event.run_id.clone(),
+                strategy_id: self.id.clone(),
+                market_id: event.market_id.clone(),
+                edge_bps: 10,
+                confidence: Decimal::new(100, 2),
+                reason: "fixed strategy".to_string(),
+                inputs: serde_json::json!({ "event_id": event.event_id }),
+                ts_decision_ms: 1,
+            }])
+        }
+    }
 
     #[test]
     fn emits_opportunity_on_positive_edge() {
@@ -241,6 +385,8 @@ mod tests {
             .expect("strategy should succeed");
 
         assert_eq!(out.len(), 1);
+        assert_eq!(out[0].strategy_id, "placeholder_v1");
+        assert!(out[0].opportunity_id.starts_with("placeholder_v1-opp-"));
     }
 
     #[test]
@@ -299,5 +445,96 @@ mod tests {
         assert_eq!(hydrated.book_bids.len(), 1);
         assert_eq!(hydrated.book_asks.len(), 1);
         assert_eq!(hydrated.outcome_id.as_deref(), Some("yes"));
+    }
+
+    #[test]
+    fn strategy_engine_builds_from_builtin_ids() {
+        let mut engine = StrategyEngine::from_builtin_ids(&["placeholder_v1".to_string()], 1)
+            .expect("strategy engine should build");
+        let event = MarketEvent {
+            event_id: "e1".to_string(),
+            run_id: "run1".to_string(),
+            source: DataSource::Ws,
+            market_id: "m1".to_string(),
+            outcome_id: None,
+            best_bid: Some(Decimal::new(55, 2)),
+            best_ask: Some(Decimal::new(50, 2)),
+            last_trade: None,
+            bid_size: None,
+            ask_size: None,
+            book_bids: vec![],
+            book_asks: vec![],
+            source_seq: Some(1),
+            recovery_applied: false,
+            ts_event_ms: 1,
+            ts_ingest_ms: 2,
+        };
+
+        let out = engine
+            .on_market_event(
+                &event,
+                &StrategyContext {
+                    run_id: "run1".to_string(),
+                },
+            )
+            .expect("strategy engine should run");
+        assert_eq!(out.len(), 1);
+        assert_eq!(out[0].strategy_id, "placeholder_v1");
+        assert_eq!(engine.strategy_ids(), vec!["placeholder_v1".to_string()]);
+    }
+
+    #[test]
+    fn strategy_engine_rejects_unknown_builtin_id() {
+        let err = match StrategyEngine::from_builtin_ids(&["unknown_v1".to_string()], 1) {
+            Ok(_) => panic!("unknown strategy id should fail"),
+            Err(err) => err,
+        };
+        assert!(
+            err.to_string().contains("unknown built-in strategy id"),
+            "unexpected error: {err}"
+        );
+    }
+
+    #[test]
+    fn strategy_engine_supports_manual_plugin_replacement() {
+        let plugin = RegisteredStrategy::new(
+            "fixed_v1",
+            Box::new(FixedStrategy {
+                id: "fixed_v1".to_string(),
+            }),
+        )
+        .expect("registered strategy should succeed");
+        let mut engine = StrategyEngine::new(vec![plugin]).expect("engine should build");
+
+        let event = MarketEvent {
+            event_id: "e1".to_string(),
+            run_id: "run1".to_string(),
+            source: DataSource::Ws,
+            market_id: "m1".to_string(),
+            outcome_id: None,
+            best_bid: Some(Decimal::new(50, 2)),
+            best_ask: Some(Decimal::new(51, 2)),
+            last_trade: None,
+            bid_size: None,
+            ask_size: None,
+            book_bids: vec![],
+            book_asks: vec![],
+            source_seq: Some(1),
+            recovery_applied: false,
+            ts_event_ms: 1,
+            ts_ingest_ms: 2,
+        };
+
+        let out = engine
+            .on_market_event(
+                &event,
+                &StrategyContext {
+                    run_id: "run1".to_string(),
+                },
+            )
+            .expect("engine should run");
+        assert_eq!(out.len(), 1);
+        assert_eq!(out[0].strategy_id, "fixed_v1");
+        assert_eq!(out[0].opportunity_id, "fixed_v1-fixed");
     }
 }

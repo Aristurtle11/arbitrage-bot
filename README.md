@@ -31,7 +31,7 @@ chmod +x scripts/pre-commit.sh scripts/doc-audit.sh
 ./scripts/doc-audit.sh
 
 # 4) 运行最小端到端流程（mock -> strategy -> paper execution -> storage）
-cargo run -p app -- --max-events 20 --event-delay-ms 20 --min-edge-bps 5 --output data/events.jsonl
+cargo run -p app -- --max-events 20 --event-delay-ms 20 --min-edge-bps 5 --strategies placeholder_v1 --output data/events.jsonl
 
 # 5) 打开 debug 日志（可选，排障用）
 RUST_LOG=debug cargo run -p app -- --max-events 10 --event-delay-ms 10
@@ -51,6 +51,7 @@ RUST_LOG=info cargo run -p app -- \
 # 8) 按市场 slug 自动解析并订阅全部 outcome token（更易读）
 RUST_LOG=info cargo run -p app -- \
   --source polymarket \
+  --strategies placeholder_v1 \
   --market-slug will-trump-deport-less-than-250000 \
   --max-events 10 \
   --output data/events_polymarket_slug.jsonl
@@ -77,4 +78,5 @@ scripts/verify-data-gate.sh \
 - Event output: `data/events.jsonl`
 - Real endpoint adapter: Polymarket public WS + REST fallback
 - Slug helper: `--market-slug` 可自动解析 market 的全部 outcome token ids
+- Strategy plugins: `--strategies` 可按 ID 启用策略（当前内置 `placeholder_v1`）
 - Data gate: `verify-data-gate.sh` 可一键执行 AB-013 核心校验

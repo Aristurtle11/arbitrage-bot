@@ -100,7 +100,7 @@ items:
   - id: AB-003
     title: Implement opportunity detection framework
     priority: P0
-    status: todo
+    status: done
     type: feature
     dependencies: [AB-011, AB-013]
     scope:

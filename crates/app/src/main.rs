@@ -15,7 +15,7 @@ use domain::{
     NormalizeContext, ReplayQuery, StoredEvent, Strategy, StrategyContext,
 };
 use engine_execution::PaperExecutionEngine;
-use engine_strategy::{MarketStateStore, PlaceholderStrategy};
+use engine_strategy::{MarketStateStore, StrategyEngine};
 use reqwest::Client;
 use rust_decimal::Decimal;
 use serde::Deserialize;
@@ -47,6 +47,7 @@ impl MarketSource {
 struct AppConfig {
     source: MarketSource,
     market_ids: Vec<String>,
+    strategies: Vec<String>,
     market_slug: Option<String>,
     market_ws_url: String,
     market_rest_url: String,
@@ -63,6 +64,7 @@ impl Default for AppConfig {
         Self {
             source: MarketSource::Mock,
             market_ids: vec!["market-1".to_string()],
+            strategies: vec!["placeholder_v1".to_string()],
             market_slug: None,
             market_ws_url: "wss://ws-subscriptions-clob.polymarket.com/ws/market".to_string(),
             market_rest_url: "https://clob.polymarket.com".to_string(),
@@ -250,6 +252,16 @@ fn parse_args() -> Result<AppConfig> {
                 cfg.market_ids = parsed;
                 market_ids_set = true;
             }
+            "--strategies" => {
+                let value = args
+                    .next()
+                    .ok_or_else(|| anyhow!("--strategies requires a value"))?;
+                let parsed = parse_ids(&value);
+                if parsed.is_empty() {
+                    return Err(anyhow!("--strategies must not be empty"));
+                }
+                cfg.strategies = parsed;
+            }
             "--market-slug" => {
                 cfg.market_slug = Some(
                     args.next()
@@ -338,6 +350,7 @@ fn print_help() {
          Options:\n\
            --source <mock|polymarket>    Data source (default: mock)\n\
            --market-ids <id1,id2>        Subscribed token/market ids\n\
+           --strategies <s1,s2>          Enabled strategy plugins (default: placeholder_v1)\n\
            --market-slug <slug>          Resolve slug to all outcome token ids (polymarket)\n\
            --ws-url <URL>                Market websocket url\n\
            --rest-url <URL>              REST snapshot base url\n\
@@ -426,6 +439,7 @@ async fn main() -> Result<()> {
         source = ?cfg.source,
         market_slug = ?cfg.market_slug,
         market_ids = ?cfg.market_ids,
+        strategies = ?cfg.strategies,
         max_events = cfg.max_events,
         event_delay_ms = cfg.event_delay_ms,
         simulate_disconnect_every = cfg.simulate_disconnect_every,
@@ -439,7 +453,7 @@ async fn main() -> Result<()> {
 
     let mut ingestion = build_runtime(&run_id, &cfg);
     let normalizer = SimpleEventNormalizer;
-    let mut strategy = PlaceholderStrategy::new("placeholder_v1", cfg.min_edge_bps);
+    let mut strategy = StrategyEngine::from_builtin_ids(&cfg.strategies, cfg.min_edge_bps)?;
     let mut market_state = MarketStateStore::new();
     let mut execution = PaperExecutionEngine::new(cfg.fee_bps, Decimal::new(10, 0));
     let store = JsonlEventStore::new(&cfg.output_path).await?;
