@@ -60,6 +60,25 @@ items:
       - Unit tests for strategy interface contract
       - E2E path from market event to opportunity event
 
+  - id: AB-010
+    title: Add real Polymarket endpoint adapter baseline
+    priority: P0
+    status: done
+    type: feature
+    dependencies: [AB-002]
+    scope:
+      - Add public WebSocket market adapter for Polymarket CLOB
+      - Add REST /book snapshot adapter as reconnect fallback
+      - Emit full orderbook levels in normalized market events
+    acceptance_criteria:
+      - App can switch between mock and polymarket sources via runtime args
+      - Reconnect path emits recovery events built from REST snapshots
+      - JSONL output includes orderbook depth fields for replay/inspection
+    dod:
+      - cargo fmt --all --check
+      - cargo clippy --all-targets --all-features -- -D warnings
+      - cargo test --all
+
   - id: AB-004
     title: Implement paper trading execution pipeline
     priority: P0

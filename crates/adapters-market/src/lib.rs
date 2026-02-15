@@ -1,20 +1,290 @@
-// @Input 依赖: [domain trait/model, tokio 定时器]
-// @Output 提供: [mock 行情流、去重协调器、基础归一化器]
-// @Pos 【身份】 市场接入适配层 MVP 实现。
-//      【权力】 生成/消费行情输入并输出统一事件。
-//      【约束】 当前仅提供 mock 实现，不接入真实交易所。
+// @Input 依赖: [domain trait/model, tokio 定时器, reqwest, tokio-tungstenite]
+// @Output 提供: [mock/real 行情流、REST snapshot、去重协调器、归一化器]
+// @Pos 【身份】 市场接入适配层实现文件，承载 mock 与 Polymarket endpoint adapter。
+//      【权力】 连接实时 WS、拉取 REST 订单簿快照，并输出统一 RawMarketMessage。
+//      【约束】 当前仅使用公开行情接口，不处理私有账户通道或真实下单权限。
 
 use async_trait::async_trait;
 use domain::{
     now_ms, DataSource, EventNormalizer, IngestionError, MarketEvent, MarketStream,
-    NormalizeContext, NormalizeError, OrderedRawMessage, RawMarketMessage, RawSnapshot,
-    SnapshotClient,
+    NormalizeContext, NormalizeError, OrderBookLevel, OrderedRawMessage, RawMarketMessage,
+    RawSnapshot, SnapshotClient,
 };
+use futures_util::{SinkExt, StreamExt};
+use reqwest::Client;
 use rust_decimal::Decimal;
-use std::collections::HashSet;
+use serde_json::Value;
+use std::collections::{HashSet, VecDeque};
+use std::str::FromStr;
 use std::time::Duration;
+use tokio::net::TcpStream;
 use tokio::time::sleep;
+use tokio_tungstenite::{connect_async, tungstenite::Message, MaybeTlsStream, WebSocketStream};
 use tracing::{debug, info, warn};
+
+type WsConnection = WebSocketStream<MaybeTlsStream<TcpStream>>;
+
+fn parse_decimal(value: &Value) -> Option<Decimal> {
+    match value {
+        Value::String(s) => Decimal::from_str(s).ok(),
+        Value::Number(n) => Decimal::from_str(&n.to_string()).ok(),
+        _ => None,
+    }
+}
+
+fn parse_levels(value: Option<&Value>) -> Vec<OrderBookLevel> {
+    let mut out = Vec::new();
+    let Some(Value::Array(levels)) = value else {
+        return out;
+    };
+
+    for level in levels {
+        let Some(obj) = level.as_object() else {
+            continue;
+        };
+        let Some(price) = obj.get("price").and_then(parse_decimal) else {
+            continue;
+        };
+        let Some(size) = obj.get("size").and_then(parse_decimal) else {
+            continue;
+        };
+
+        out.push(OrderBookLevel { price, size });
+    }
+
+    out
+}
+
+fn parse_timestamp_ms(value: Option<&Value>) -> i64 {
+    let Some(ts_value) = value else {
+        return now_ms();
+    };
+
+    let raw = match ts_value {
+        Value::String(s) => s.clone(),
+        Value::Number(n) => n.to_string(),
+        _ => return now_ms(),
+    };
+
+    if let Ok(ts) = raw.parse::<i64>() {
+        if ts > 1_000_000_000_000_000 {
+            return ts / 1_000_000;
+        }
+        if ts > 1_000_000_000_000 {
+            return ts;
+        }
+        if ts > 1_000_000_000 {
+            return ts * 1000;
+        }
+    }
+
+    now_ms()
+}
+
+fn sort_bids_desc(mut levels: Vec<OrderBookLevel>) -> Vec<OrderBookLevel> {
+    levels.sort_by(|a, b| b.price.cmp(&a.price));
+    levels
+}
+
+fn sort_asks_asc(mut levels: Vec<OrderBookLevel>) -> Vec<OrderBookLevel> {
+    levels.sort_by(|a, b| a.price.cmp(&b.price));
+    levels
+}
+
+fn best_bid(levels: &[OrderBookLevel]) -> Option<OrderBookLevel> {
+    levels.iter().max_by(|a, b| a.price.cmp(&b.price)).cloned()
+}
+
+fn best_ask(levels: &[OrderBookLevel]) -> Option<OrderBookLevel> {
+    levels.iter().min_by(|a, b| a.price.cmp(&b.price)).cloned()
+}
+
+fn snapshot_to_market_event(
+    run_id: &str,
+    snapshot: RawSnapshot,
+    event_prefix: &str,
+    sequence: u64,
+    recovery_applied: bool,
+) -> RawMarketMessage {
+    RawMarketMessage {
+        event_id: format!("{event_prefix}-{sequence}:{}", snapshot.market_id),
+        run_id: run_id.to_string(),
+        source: DataSource::Rest,
+        market_id: snapshot.market_id,
+        outcome_id: None,
+        best_bid: snapshot.best_bid,
+        best_ask: snapshot.best_ask,
+        last_trade: None,
+        bid_size: snapshot.bid_size,
+        ask_size: snapshot.ask_size,
+        book_bids: snapshot.book_bids,
+        book_asks: snapshot.book_asks,
+        source_seq: None,
+        recovery_applied,
+        ts_event_ms: snapshot.ts_snapshot_ms,
+        ts_ingest_ms: now_ms(),
+    }
+}
+
+fn parse_book_message(
+    value: &Value,
+    run_id: &str,
+    subscribed_assets: &HashSet<String>,
+) -> Option<RawMarketMessage> {
+    let market_id = value
+        .get("asset_id")
+        .and_then(Value::as_str)
+        .or_else(|| value.get("market").and_then(Value::as_str))
+        .unwrap_or_default()
+        .to_string();
+    if market_id.is_empty() {
+        return None;
+    }
+    if !subscribed_assets.is_empty() && !subscribed_assets.contains(&market_id) {
+        return None;
+    }
+
+    let bids = sort_bids_desc(parse_levels(value.get("bids")));
+    let asks = sort_asks_asc(parse_levels(value.get("asks")));
+    let best_bid_level = best_bid(&bids);
+    let best_ask_level = best_ask(&asks);
+    let best_bid_price = best_bid_level
+        .as_ref()
+        .map(|x| x.price)
+        .or_else(|| value.get("best_bid").and_then(parse_decimal));
+    let best_ask_price = best_ask_level
+        .as_ref()
+        .map(|x| x.price)
+        .or_else(|| value.get("best_ask").and_then(parse_decimal));
+    let bid_size = best_bid_level
+        .as_ref()
+        .map(|x| x.size)
+        .or_else(|| value.get("bid_size").and_then(parse_decimal));
+    let ask_size = best_ask_level
+        .as_ref()
+        .map(|x| x.size)
+        .or_else(|| value.get("ask_size").and_then(parse_decimal));
+
+    if bids.is_empty() && asks.is_empty() && best_bid_price.is_none() && best_ask_price.is_none() {
+        return None;
+    }
+
+    let hash = value.get("hash").and_then(Value::as_str).unwrap_or("na");
+    let ts_event_ms = parse_timestamp_ms(value.get("timestamp"));
+
+    Some(RawMarketMessage {
+        event_id: format!("ws-book:{market_id}:{hash}:{ts_event_ms}"),
+        run_id: run_id.to_string(),
+        source: DataSource::Ws,
+        market_id,
+        outcome_id: None,
+        best_bid: best_bid_price,
+        best_ask: best_ask_price,
+        last_trade: None,
+        bid_size,
+        ask_size,
+        book_bids: bids,
+        book_asks: asks,
+        source_seq: None,
+        recovery_applied: false,
+        ts_event_ms,
+        ts_ingest_ms: now_ms(),
+    })
+}
+
+fn parse_price_change_messages(
+    value: &Value,
+    run_id: &str,
+    subscribed_assets: &HashSet<String>,
+) -> Vec<RawMarketMessage> {
+    let Some(changes) = value.get("price_changes").and_then(Value::as_array) else {
+        return Vec::new();
+    };
+
+    let ts_event_ms = parse_timestamp_ms(value.get("timestamp"));
+    let ts_ingest_ms = now_ms();
+    let batch_hash = value.get("hash").and_then(Value::as_str).unwrap_or("na");
+    let mut messages = Vec::new();
+
+    for (index, change) in changes.iter().enumerate() {
+        let Some(asset_id) = change.get("asset_id").and_then(Value::as_str) else {
+            continue;
+        };
+        if !subscribed_assets.is_empty() && !subscribed_assets.contains(asset_id) {
+            continue;
+        }
+
+        let price = change.get("price").and_then(parse_decimal);
+        let size = change.get("size").and_then(parse_decimal);
+        let side = change
+            .get("side")
+            .and_then(Value::as_str)
+            .unwrap_or_default();
+        let (bid_size, ask_size) = if side.eq_ignore_ascii_case("buy") {
+            (size, None)
+        } else if side.eq_ignore_ascii_case("sell") {
+            (None, size)
+        } else {
+            (None, None)
+        };
+        let hash = change
+            .get("hash")
+            .and_then(Value::as_str)
+            .unwrap_or(batch_hash);
+
+        messages.push(RawMarketMessage {
+            event_id: format!("ws-price-change:{asset_id}:{hash}:{ts_event_ms}:{index}"),
+            run_id: run_id.to_string(),
+            source: DataSource::Ws,
+            market_id: asset_id.to_string(),
+            outcome_id: None,
+            best_bid: change.get("best_bid").and_then(parse_decimal),
+            best_ask: change.get("best_ask").and_then(parse_decimal),
+            last_trade: price,
+            bid_size,
+            ask_size,
+            book_bids: Vec::new(),
+            book_asks: Vec::new(),
+            source_seq: None,
+            recovery_applied: false,
+            ts_event_ms,
+            ts_ingest_ms,
+        });
+    }
+
+    messages
+}
+
+fn parse_polymarket_ws_value(
+    value: &Value,
+    run_id: &str,
+    subscribed_assets: &HashSet<String>,
+) -> Vec<RawMarketMessage> {
+    match value {
+        Value::Array(items) => items
+            .iter()
+            .flat_map(|item| parse_polymarket_ws_value(item, run_id, subscribed_assets))
+            .collect(),
+        Value::Object(_) => {
+            let mut messages = parse_price_change_messages(value, run_id, subscribed_assets);
+            if let Some(book_message) = parse_book_message(value, run_id, subscribed_assets) {
+                messages.push(book_message);
+            }
+            messages
+        }
+        _ => Vec::new(),
+    }
+}
+
+fn parse_polymarket_ws_messages(
+    text: &str,
+    run_id: &str,
+    subscribed_assets: &HashSet<String>,
+) -> Result<Vec<RawMarketMessage>, IngestionError> {
+    let value: Value = serde_json::from_str(text)
+        .map_err(|e| IngestionError::Read(format!("invalid ws json payload: {e}")))?;
+    Ok(parse_polymarket_ws_value(&value, run_id, subscribed_assets))
+}
 
 pub struct MockMarketStream {
     connected: bool,
@@ -38,6 +308,15 @@ impl MockMarketStream {
             } else {
                 bid + Decimal::new(2, 2)
             };
+            let book_bids = vec![OrderBookLevel {
+                price: bid,
+                size: Decimal::new(10 + (idx % 3) as i64, 0),
+            }];
+            let book_asks = vec![OrderBookLevel {
+                price: ask,
+                size: Decimal::new(8 + (idx % 4) as i64, 0),
+            }];
+
             let event = RawMarketMessage {
                 event_id: format!("ws-{idx}"),
                 run_id: run_id.clone(),
@@ -47,8 +326,10 @@ impl MockMarketStream {
                 best_bid: Some(bid),
                 best_ask: Some(ask),
                 last_trade: Some((bid + ask) / Decimal::new(2, 0)),
-                bid_size: Some(Decimal::new(10 + (idx % 3) as i64, 0)),
-                ask_size: Some(Decimal::new(8 + (idx % 4) as i64, 0)),
+                bid_size: book_bids.first().map(|x| x.size),
+                ask_size: book_asks.first().map(|x| x.size),
+                book_bids,
+                book_asks,
                 source_seq: Some((idx + 1) as u64),
                 recovery_applied: false,
                 ts_event_ms: base_ts + (idx as i64 * 100),
@@ -151,10 +432,216 @@ pub struct MockSnapshotClient;
 impl SnapshotClient for MockSnapshotClient {
     async fn fetch_snapshot(&self, market_id: &str) -> Result<RawSnapshot, IngestionError> {
         info!(market_id = market_id, "rest_snapshot_fetched");
+        let bids = vec![OrderBookLevel {
+            price: Decimal::new(50, 2),
+            size: Decimal::new(10, 0),
+        }];
+        let asks = vec![OrderBookLevel {
+            price: Decimal::new(51, 2),
+            size: Decimal::new(10, 0),
+        }];
+
         Ok(RawSnapshot {
             market_id: market_id.to_string(),
             ts_snapshot_ms: now_ms(),
+            best_bid: bids.first().map(|x| x.price),
+            best_ask: asks.first().map(|x| x.price),
+            bid_size: bids.first().map(|x| x.size),
+            ask_size: asks.first().map(|x| x.size),
+            book_bids: bids,
+            book_asks: asks,
         })
+    }
+}
+
+pub struct PolymarketRestSnapshotClient {
+    base_url: String,
+    client: Client,
+}
+
+impl PolymarketRestSnapshotClient {
+    pub fn new(base_url: impl Into<String>) -> Self {
+        Self {
+            base_url: base_url.into().trim_end_matches('/').to_string(),
+            client: Client::new(),
+        }
+    }
+}
+
+#[async_trait]
+impl SnapshotClient for PolymarketRestSnapshotClient {
+    async fn fetch_snapshot(&self, market_id: &str) -> Result<RawSnapshot, IngestionError> {
+        let url = format!("{}/book", self.base_url);
+        let response = self
+            .client
+            .get(url)
+            .query(&[("token_id", market_id)])
+            .send()
+            .await
+            .map_err(|e| IngestionError::Connection(format!("rest request failed: {e}")))?;
+
+        if !response.status().is_success() {
+            return Err(IngestionError::Connection(format!(
+                "rest snapshot failed with status {}",
+                response.status()
+            )));
+        }
+
+        let body: Value = response
+            .json()
+            .await
+            .map_err(|e| IngestionError::Read(format!("invalid rest snapshot body: {e}")))?;
+
+        let bids = sort_bids_desc(parse_levels(body.get("bids")));
+        let asks = sort_asks_asc(parse_levels(body.get("asks")));
+        let best_bid_level = best_bid(&bids);
+        let best_ask_level = best_ask(&asks);
+
+        let snapshot_market_id = body
+            .get("asset_id")
+            .and_then(Value::as_str)
+            .unwrap_or(market_id)
+            .to_string();
+
+        info!(market_id = market_id, "rest_snapshot_fetched");
+
+        Ok(RawSnapshot {
+            market_id: snapshot_market_id,
+            ts_snapshot_ms: parse_timestamp_ms(body.get("timestamp")),
+            best_bid: best_bid_level.as_ref().map(|x| x.price),
+            best_ask: best_ask_level.as_ref().map(|x| x.price),
+            bid_size: best_bid_level.as_ref().map(|x| x.size),
+            ask_size: best_ask_level.as_ref().map(|x| x.size),
+            book_bids: bids,
+            book_asks: asks,
+        })
+    }
+}
+
+pub struct PolymarketWsMarketStream {
+    run_id: String,
+    ws_url: String,
+    asset_ids: Vec<String>,
+    subscribed_assets: HashSet<String>,
+    pending_messages: VecDeque<RawMarketMessage>,
+    connection: Option<WsConnection>,
+    connected: bool,
+}
+
+impl PolymarketWsMarketStream {
+    pub fn new(run_id: String, ws_url: impl Into<String>, asset_ids: Vec<String>) -> Self {
+        let subscribed_assets = asset_ids.iter().cloned().collect();
+        Self {
+            run_id,
+            ws_url: ws_url.into(),
+            asset_ids,
+            subscribed_assets,
+            pending_messages: VecDeque::new(),
+            connection: None,
+            connected: false,
+        }
+    }
+}
+
+#[async_trait]
+impl MarketStream for PolymarketWsMarketStream {
+    async fn connect(&mut self) -> Result<(), IngestionError> {
+        let (mut ws, _response) = connect_async(&self.ws_url)
+            .await
+            .map_err(|e| IngestionError::Connection(format!("ws connect failed: {e}")))?;
+
+        let subscribe = serde_json::json!({
+            "type": "market",
+            "assets_ids": self.asset_ids,
+        });
+
+        ws.send(Message::Text(subscribe.to_string().into()))
+            .await
+            .map_err(|e| IngestionError::Connection(format!("ws subscribe failed: {e}")))?;
+
+        self.connection = Some(ws);
+        self.pending_messages.clear();
+        self.connected = true;
+        info!(ws_url = %self.ws_url, "polymarket ws connected and subscribed");
+        Ok(())
+    }
+
+    async fn next_message(&mut self) -> Result<Option<RawMarketMessage>, IngestionError> {
+        if !self.connected {
+            return Err(IngestionError::Connection(
+                "polymarket ws called before connect".to_string(),
+            ));
+        }
+
+        if let Some(message) = self.pending_messages.pop_front() {
+            return Ok(Some(message));
+        }
+
+        let ws = self
+            .connection
+            .as_mut()
+            .ok_or_else(|| IngestionError::Connection("missing ws connection".to_string()))?;
+
+        loop {
+            let next = ws.next().await;
+            let Some(frame) = next else {
+                self.connected = false;
+                return Err(IngestionError::Connection(
+                    "ws connection closed by server".to_string(),
+                ));
+            };
+
+            match frame {
+                Ok(Message::Text(text)) => {
+                    match parse_polymarket_ws_messages(&text, &self.run_id, &self.subscribed_assets)
+                    {
+                        Ok(messages) if !messages.is_empty() => {
+                            debug!(count = messages.len(), "parsed ws payload messages");
+                            self.pending_messages.extend(messages);
+                            if let Some(message) = self.pending_messages.pop_front() {
+                                return Ok(Some(message));
+                            }
+                        }
+                        Ok(_) => {
+                            debug!("ignored unsupported ws payload");
+                        }
+                        Err(e) => {
+                            warn!(error = %e, "failed to parse ws payload");
+                        }
+                    }
+                }
+                Ok(Message::Ping(payload)) => {
+                    ws.send(Message::Pong(payload)).await.map_err(|e| {
+                        IngestionError::Connection(format!("ws pong send failed: {e}"))
+                    })?;
+                }
+                Ok(Message::Pong(_)) => {}
+                Ok(Message::Binary(_)) => {}
+                Ok(Message::Close(frame)) => {
+                    self.connected = false;
+                    return Err(IngestionError::Connection(format!(
+                        "ws closed by peer: {:?}",
+                        frame
+                    )));
+                }
+                Ok(Message::Frame(_)) => {}
+                Err(e) => {
+                    self.connected = false;
+                    return Err(IngestionError::Connection(format!("ws read failed: {e}")));
+                }
+            }
+        }
+    }
+
+    async fn shutdown(&mut self, _deadline_ms: u64) -> Result<(), IngestionError> {
+        self.connected = false;
+        if let Some(mut ws) = self.connection.take() {
+            ws.close(None)
+                .await
+                .map_err(|e| IngestionError::Connection(format!("ws close failed: {e}")))?;
+        }
+        info!("polymarket ws shutdown");
+        Ok(())
     }
 }
 
@@ -193,10 +680,10 @@ pub struct ResilientIngestion<S, C> {
     snapshot: C,
     merge: MergeCoordinator,
     run_id: String,
-    market_id: String,
+    market_ids: Vec<String>,
     reconnect_backoff_ms: u64,
     recovery_counter: u64,
-    last_source_seq: Option<u64>,
+    pending_recovery: VecDeque<OrderedRawMessage>,
 }
 
 impl<S, C> ResilientIngestion<S, C>
@@ -208,7 +695,7 @@ where
         stream: S,
         snapshot: C,
         run_id: String,
-        market_id: String,
+        market_ids: Vec<String>,
         reconnect_backoff_ms: u64,
     ) -> Self {
         Self {
@@ -216,25 +703,27 @@ where
             snapshot,
             merge: MergeCoordinator::default(),
             run_id,
-            market_id,
+            market_ids,
             reconnect_backoff_ms,
             recovery_counter: 0,
-            last_source_seq: None,
+            pending_recovery: VecDeque::new(),
         }
     }
 
     pub async fn connect(&mut self) -> Result<(), IngestionError> {
-        self.stream.connect().await
+        self.stream.connect().await?;
+        self.enqueue_snapshots("rest-bootstrap", false).await;
+        Ok(())
     }
 
     pub async fn next_ordered(&mut self) -> Result<Option<OrderedRawMessage>, IngestionError> {
+        if let Some(recovery) = self.pending_recovery.pop_front() {
+            return Ok(Some(recovery));
+        }
+
         loop {
             match self.stream.next_message().await {
                 Ok(Some(msg)) => {
-                    if let Some(seq) = msg.source_seq {
-                        self.last_source_seq = Some(seq);
-                    }
-
                     if let Some(ordered) = self.merge.accept(msg) {
                         return Ok(Some(ordered));
                     }
@@ -244,34 +733,10 @@ where
                     warn!(error = %err, "market stream error; reconnecting with fallback");
                     sleep(Duration::from_millis(self.reconnect_backoff_ms)).await;
                     self.stream.connect().await?;
+                    self.enqueue_snapshots("rest-recovery", true).await;
 
-                    let snapshot = self.snapshot.fetch_snapshot(&self.market_id).await?;
-                    self.recovery_counter += 1;
-                    let recovery_event = RawMarketMessage {
-                        event_id: format!("rest-recovery-{}", self.recovery_counter),
-                        run_id: self.run_id.clone(),
-                        source: DataSource::Rest,
-                        market_id: snapshot.market_id,
-                        outcome_id: Some("yes".to_string()),
-                        best_bid: Some(Decimal::new(50, 2)),
-                        best_ask: Some(Decimal::new(51, 2)),
-                        last_trade: Some(Decimal::new(505, 3)),
-                        bid_size: Some(Decimal::new(10, 0)),
-                        ask_size: Some(Decimal::new(10, 0)),
-                        source_seq: None,
-                        recovery_applied: true,
-                        ts_event_ms: snapshot.ts_snapshot_ms,
-                        ts_ingest_ms: now_ms(),
-                    };
-
-                    info!(
-                        recovery_event_id = %recovery_event.event_id,
-                        source_seq = ?recovery_event.source_seq,
-                        "recovery event generated from rest snapshot"
-                    );
-
-                    if let Some(ordered) = self.merge.accept(recovery_event) {
-                        return Ok(Some(ordered));
+                    if let Some(recovery) = self.pending_recovery.pop_front() {
+                        return Ok(Some(recovery));
                     }
                 }
             }
@@ -280,6 +745,39 @@ where
 
     pub async fn shutdown(&mut self, deadline_ms: u64) -> Result<(), IngestionError> {
         self.stream.shutdown(deadline_ms).await
+    }
+
+    async fn enqueue_snapshots(&mut self, event_prefix: &str, recovery_applied: bool) {
+        for market_id in self.market_ids.clone() {
+            match self.snapshot.fetch_snapshot(&market_id).await {
+                Ok(snapshot) => {
+                    self.recovery_counter += 1;
+                    let snapshot_event = snapshot_to_market_event(
+                        &self.run_id,
+                        snapshot,
+                        event_prefix,
+                        self.recovery_counter,
+                        recovery_applied,
+                    );
+
+                    info!(
+                        snapshot_event_id = %snapshot_event.event_id,
+                        market_id = %snapshot_event.market_id,
+                        bids = snapshot_event.book_bids.len(),
+                        asks = snapshot_event.book_asks.len(),
+                        recovery_applied,
+                        "snapshot event generated from rest endpoint"
+                    );
+
+                    if let Some(ordered) = self.merge.accept(snapshot_event) {
+                        self.pending_recovery.push_back(ordered);
+                    }
+                }
+                Err(fetch_err) => {
+                    warn!(market_id = %market_id, error = %fetch_err, "rest snapshot fetch failed");
+                }
+            }
+        }
     }
 }
 
@@ -319,6 +817,8 @@ impl EventNormalizer for SimpleEventNormalizer {
             last_trade: raw.last_trade,
             bid_size: raw.bid_size,
             ask_size: raw.ask_size,
+            book_bids: raw.book_bids,
+            book_asks: raw.book_asks,
             source_seq: raw.source_seq,
             recovery_applied: raw.recovery_applied,
             ts_event_ms: raw.ts_event_ms,
@@ -347,6 +847,14 @@ mod tests {
             last_trade: None,
             bid_size: None,
             ask_size: None,
+            book_bids: vec![OrderBookLevel {
+                price: Decimal::new(50, 2),
+                size: Decimal::new(10, 0),
+            }],
+            book_asks: vec![OrderBookLevel {
+                price: Decimal::new(51, 2),
+                size: Decimal::new(10, 0),
+            }],
             source_seq: Some(1),
             recovery_applied: false,
             ts_event_ms: 1,
@@ -362,8 +870,13 @@ mod tests {
         let run_id = "run-recovery".to_string();
         let stream = MockMarketStream::new(run_id.clone(), 0, 6).with_disconnect_every(3);
         let snapshot = MockSnapshotClient;
-        let mut ingestion =
-            ResilientIngestion::new(stream, snapshot, run_id.clone(), "market-1".to_string(), 0);
+        let mut ingestion = ResilientIngestion::new(
+            stream,
+            snapshot,
+            run_id.clone(),
+            vec!["market-1".to_string()],
+            0,
+        );
 
         ingestion.connect().await.expect("connect should succeed");
 
@@ -377,6 +890,8 @@ mod tests {
             count += 1;
             if matches!(msg.source, DataSource::Rest) && msg.recovery_applied {
                 seen_recovery = true;
+                assert!(!msg.book_bids.is_empty());
+                assert!(!msg.book_asks.is_empty());
             }
         }
 
@@ -392,5 +907,94 @@ mod tests {
             .shutdown(100)
             .await
             .expect("shutdown should succeed");
+    }
+
+    #[test]
+    fn parse_ws_book_message_extracts_orderbook_levels() {
+        let payload = r#"{
+            "event_type": "book",
+            "asset_id": "asset-1",
+            "timestamp": "1758545857499871000",
+            "hash": "0xabc",
+            "bids": [{"price":"0.24","size":"123.45"}],
+            "asks": [{"price":"0.26","size":"345.67"}]
+        }"#;
+
+        let mut subscribed = HashSet::new();
+        subscribed.insert("asset-1".to_string());
+        let parsed = parse_polymarket_ws_messages(payload, "run-1", &subscribed)
+            .expect("parse should succeed");
+
+        assert_eq!(parsed.len(), 1);
+        assert_eq!(parsed[0].market_id, "asset-1");
+        assert_eq!(parsed[0].book_bids.len(), 1);
+        assert_eq!(parsed[0].book_asks.len(), 1);
+        assert_eq!(parsed[0].best_bid, Some(Decimal::new(24, 2)));
+        assert_eq!(parsed[0].best_ask, Some(Decimal::new(26, 2)));
+    }
+
+    #[test]
+    fn parse_ws_array_book_message_extracts_orderbook_levels() {
+        let payload = r#"[
+            {
+                "asset_id": "asset-1",
+                "timestamp": "1758545857499871000",
+                "hash": "0xabc",
+                "bids": [{"price":"0.24","size":"123.45"}],
+                "asks": [{"price":"0.26","size":"345.67"}]
+            }
+        ]"#;
+
+        let mut subscribed = HashSet::new();
+        subscribed.insert("asset-1".to_string());
+        let parsed = parse_polymarket_ws_messages(payload, "run-1", &subscribed)
+            .expect("parse should succeed");
+
+        assert_eq!(parsed.len(), 1);
+        assert_eq!(parsed[0].market_id, "asset-1");
+        assert_eq!(parsed[0].book_bids.len(), 1);
+        assert_eq!(parsed[0].book_asks.len(), 1);
+    }
+
+    #[test]
+    fn parse_ws_price_changes_extracts_realtime_updates() {
+        let payload = r#"{
+            "market": "0xabc",
+            "timestamp": "1758545857499871000",
+            "price_changes": [
+                {
+                    "asset_id": "asset-1",
+                    "price": "0.41",
+                    "size": "12.50",
+                    "side": "BUY",
+                    "hash": "0xchg1",
+                    "best_bid": "0.41",
+                    "best_ask": "0.42"
+                },
+                {
+                    "asset_id": "asset-2",
+                    "price": "0.59",
+                    "size": "8.00",
+                    "side": "SELL",
+                    "hash": "0xchg2",
+                    "best_bid": "0.58",
+                    "best_ask": "0.59"
+                }
+            ]
+        }"#;
+
+        let mut subscribed = HashSet::new();
+        subscribed.insert("asset-1".to_string());
+        let parsed = parse_polymarket_ws_messages(payload, "run-1", &subscribed)
+            .expect("parse should succeed");
+
+        assert_eq!(parsed.len(), 1);
+        assert_eq!(parsed[0].market_id, "asset-1");
+        assert_eq!(parsed[0].best_bid, Some(Decimal::new(41, 2)));
+        assert_eq!(parsed[0].best_ask, Some(Decimal::new(42, 2)));
+        assert_eq!(parsed[0].last_trade, Some(Decimal::new(41, 2)));
+        assert_eq!(parsed[0].bid_size, Some(Decimal::new(1250, 2)));
+        assert!(parsed[0].book_bids.is_empty());
+        assert!(parsed[0].book_asks.is_empty());
     }
 }

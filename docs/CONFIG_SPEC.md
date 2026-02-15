@@ -31,9 +31,10 @@ run_id = "auto"
 log_level = "info"
 
 [market]
+source = "mock"                   # mock | polymarket
 websocket_url = "wss://example/ws"
 rest_base_url = "https://example/api"
-subscribe_market_ids = ["market-1"]
+subscribe_market_ids = ["market-1"]  # polymarket 时填 token ids
 rest_snapshot_interval_ms = 15000
 ws_reconnect_min_ms = 500
 ws_reconnect_max_ms = 30000
@@ -61,6 +62,7 @@ heartbeat_interval_ms = 5000
 ## 4. ENV Mapping
 | ENV Key | Target | Required in ENV | Required in Final Config |
 | --- | --- | --- | --- |
+| `ARB_MARKET_SOURCE` | `market.source` | NO | YES (has default) |
 | `ARB_RUNTIME_MODE` | `runtime.mode` | NO | YES (has default) |
 | `ARB_MARKET_WS_URL` | `market.websocket_url` | NO | YES |
 | `ARB_MARKET_REST_URL` | `market.rest_base_url` | NO | YES |
@@ -75,6 +77,7 @@ heartbeat_interval_ms = 5000
 - V5: `execution.paper.max_order_size > 0`。
 - V6: `storage.path` 父目录不存在时 SHOULD 自动创建。
 - V7: Final config 生成后 MUST 输出一次有效配置摘要（脱敏）。
+- V8: `market.source=polymarket` 时 `subscribe_market_ids` MUST 使用真实 token ids，禁止占位值。
 
 ## 6. Secret Policy
 - MVP SHOULD 不引入真实交易密钥。

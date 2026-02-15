@@ -38,9 +38,19 @@ RUST_LOG=debug cargo run -p app -- --max-events 10 --event-delay-ms 10
 
 # 6) 模拟断线并验证 REST fallback（每 5 条触发一次瞬时断线）
 RUST_LOG=debug cargo run -p app -- --max-events 20 --simulate-disconnect-every 5 --event-delay-ms 10
+
+# 7) 接入真实 Polymarket 公开行情（无需私钥）
+RUST_LOG=info cargo run -p app -- \
+  --source polymarket \
+  --market-ids <token_id_1,token_id_2> \
+  --max-events 50 \
+  --ws-url wss://ws-subscriptions-clob.polymarket.com/ws/market \
+  --rest-url https://clob.polymarket.com \
+  --output data/events_polymarket.jsonl
 ```
 
 ## Quick Notes
 - Primary language: Chinese, with key terms in English
 - Market scope for MVP: limited markets only, no full-market scan
 - Event output: `data/events.jsonl`
+- Real endpoint adapter: Polymarket public WS + REST fallback

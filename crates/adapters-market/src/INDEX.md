@@ -5,4 +5,4 @@
 
 | 成员 | 地位 | 功能 |
 | --- | --- | --- |
-| [lib.rs](lib.rs) | 市场适配实现 | mock 流、断线重连+REST fallback、去重协调器、基础归一化器 |
+| [lib.rs](lib.rs) | 市场适配实现 | mock 流、Polymarket WS/REST adapter（支持数组盘口快照 + `price_changes` 增量）、断线重连+REST fallback、去重协调器、基础归一化器 |

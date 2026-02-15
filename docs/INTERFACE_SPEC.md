@@ -67,6 +67,7 @@ pub trait EventStore {
 - C4: `ExecutionEngine` 在 MVP MUST 仅实现 paper trading 语义。
 - C5: 优雅停机时，调用顺序 MUST 为 `MarketStream.shutdown -> ExecutionEngine.shutdown -> EventStore.flush`。
 - C6: 任意 `shutdown/flush` 超时 MUST 返回明确错误码并记录剩余积压量。
+- C7: `SnapshotClient.fetch_snapshot` 返回值 MUST 包含全量订单簿层级（`book_bids/book_asks`）与买一卖一字段。
 
 ## 5. Timeout and Retry Baseline
 | Interface | Timeout | Retry |

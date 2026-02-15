@@ -4,7 +4,7 @@
 - 本文件是项目根目录的结构索引，用于声明当前成员及其职责位置。
 - 任何根目录成员变更都需要在同一提交中同步更新本文件。
 - 项目业务目标与边界以 `docs/PROJECT_CHARTER.md` 为唯一真理来源。
-- 当前根目录已支持 resilient ingestion 演示命令（见 `README.md` 断线重连示例）。
+- 当前根目录已支持 mock 与真实 Polymarket endpoint adapter 的运行命令（见 `README.md`）。
 
 | 成员 | 地位 | 功能 |
 | --- | --- | --- |

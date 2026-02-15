@@ -22,11 +22,11 @@ MVP 的重点是可追踪、可测试、可扩展，不是策略收益最大化�
 ## 3. Runtime Topology (MVP)
 ```text
 +------------------------+      +----------------------+
-| WebSocket Market Feed  | ---> | Ingestion Adapter    |
+| Polymarket WS Market   | ---> | Ingestion Adapter    |
 +------------------------+      +----------------------+
                                       |
 +------------------------+            v
-| REST Snapshot/Fallback | --> MergeCoordinator
+| Polymarket REST /book  | --> MergeCoordinator
 +------------------------+            |
                                       v
                                   Normalizer

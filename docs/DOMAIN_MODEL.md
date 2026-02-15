@@ -24,6 +24,7 @@
 | `TsMs` | Unix epoch milliseconds (UTC) | MUST 使用 UTC |
 | `SourceSeq` | 上游源序列号（u64） | SHOULD 单调递增 |
 | `IdempotencyKey` | 存储幂等键 | MUST 全局唯一（按 event type） |
+| `OrderBookLevel` | `price + size` 的挂单档位 | MUST 非负 |
 
 ## 3. Time Semantics
 - `ts_event_ms`: 上游事件产生时间。
@@ -46,6 +47,8 @@
 | `last_trade` | `Price?` | 最近成交价 |
 | `bid_size` | `Size?` | 买一数量 |
 | `ask_size` | `Size?` | 卖一数量 |
+| `book_bids` | `OrderBookLevel[]` | 买盘全量档位（可为空） |
+| `book_asks` | `OrderBookLevel[]` | 卖盘全量档位（可为空） |
 | `source_seq` | `SourceSeq?` | 上游源序列 |
 | `recovery_applied` | bool | 是否来自断线恢复补洞流程 |
 | `ts_event_ms` | `TsMs` | 上游时间 |
@@ -100,6 +103,18 @@
 | `idempotency_key` | `IdempotencyKey` | 统一幂等键（示例：`market:<event_id>`） |
 | `payload` | json | 原始事件载荷 |
 | `ts_persist_ms` | `TsMs` | 持久化时间 |
+
+### 4.6 RawSnapshot
+| Field | Type | Description |
+| --- | --- | --- |
+| `market_id` | `MarketId` | 快照所属市场 |
+| `ts_snapshot_ms` | `TsMs` | 快照时间 |
+| `best_bid` | `Price?` | 买一价格 |
+| `best_ask` | `Price?` | 卖一价格 |
+| `bid_size` | `Size?` | 买一数量 |
+| `ask_size` | `Size?` | 卖一数量 |
+| `book_bids` | `OrderBookLevel[]` | 买盘全量档位 |
+| `book_asks` | `OrderBookLevel[]` | 卖盘全量档位 |
 
 ## 5. Invariants
 - I1: `best_bid <= best_ask`（若两者同时存在）。

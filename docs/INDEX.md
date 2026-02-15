@@ -7,6 +7,7 @@
 - 当前文档基线已完成 v0.2 架构审阅修复（恢复一致性、幂等键、停机语义、错误矩阵、配置必填规则）。
 - 当前已进入 Rust workspace 可运行阶段，文档同步反映 MVP mock 流程与工程门禁。
 - 当前 backlog 已更新 ingestion 里程碑：`AB-002` 完成并纳入断线重连 + REST fallback 路径。
+- 当前已补充真实 endpoint adapter 基线：公开 Polymarket WS + REST /book fallback（`AB-010`）。
 
 | 成员 | 地位 | 功能 |
 | --- | --- | --- |

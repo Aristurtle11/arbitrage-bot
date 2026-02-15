@@ -1,11 +1,12 @@
 // @Input 依赖: [workspace 各层 crate, 运行参数, 环境变量 RUST_LOG]
 // @Output 提供: [可执行 MVP 端到端流程与结构化运行日志]
 // @Pos 【身份】 应用编排入口，负责生命周期、管道调度与汇总输出。
-//      【权力】 连接行情、策略、执行、存储四层并驱动运行。
-//      【约束】 当前仅运行 mock + paper 模式，不接入真实交易。
+//      【权力】 连接 mock/real 行情源、策略、执行、存储四层并驱动运行。
+//      【约束】 当前仅运行公开行情与 paper 模式，不接入私有交易权限。
 
 use adapters_market::{
-    MockMarketStream, MockSnapshotClient, ResilientIngestion, SimpleEventNormalizer,
+    MockMarketStream, MockSnapshotClient, PolymarketRestSnapshotClient, PolymarketWsMarketStream,
+    ResilientIngestion, SimpleEventNormalizer,
 };
 use adapters_storage::JsonlEventStore;
 use anyhow::{anyhow, Result};
@@ -22,7 +23,27 @@ use tracing_subscriber::EnvFilter;
 use uuid::Uuid;
 
 #[derive(Debug, Clone)]
+enum MarketSource {
+    Mock,
+    Polymarket,
+}
+
+impl MarketSource {
+    fn parse(raw: &str) -> Result<Self> {
+        match raw {
+            "mock" => Ok(Self::Mock),
+            "polymarket" => Ok(Self::Polymarket),
+            _ => Err(anyhow!("invalid --source value: {raw}")),
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
 struct AppConfig {
+    source: MarketSource,
+    market_ids: Vec<String>,
+    market_ws_url: String,
+    market_rest_url: String,
     max_events: usize,
     event_delay_ms: u64,
     simulate_disconnect_every: usize,
@@ -34,6 +55,10 @@ struct AppConfig {
 impl Default for AppConfig {
     fn default() -> Self {
         Self {
+            source: MarketSource::Mock,
+            market_ids: vec!["market-1".to_string()],
+            market_ws_url: "wss://ws-subscriptions-clob.polymarket.com/ws/market".to_string(),
+            market_rest_url: "https://clob.polymarket.com".to_string(),
             max_events: 20,
             event_delay_ms: 50,
             simulate_disconnect_every: 0,
@@ -52,12 +77,75 @@ struct RunStats {
     execution_events: usize,
 }
 
+enum IngestionRuntime {
+    Mock(Box<ResilientIngestion<MockMarketStream, MockSnapshotClient>>),
+    Polymarket(Box<ResilientIngestion<PolymarketWsMarketStream, PolymarketRestSnapshotClient>>),
+}
+
+impl IngestionRuntime {
+    async fn connect(&mut self) -> Result<()> {
+        match self {
+            Self::Mock(inner) => inner.connect().await.map_err(Into::into),
+            Self::Polymarket(inner) => inner.connect().await.map_err(Into::into),
+        }
+    }
+
+    async fn next_ordered(&mut self) -> Result<Option<domain::OrderedRawMessage>> {
+        match self {
+            Self::Mock(inner) => inner.next_ordered().await.map_err(Into::into),
+            Self::Polymarket(inner) => inner.next_ordered().await.map_err(Into::into),
+        }
+    }
+
+    async fn shutdown(&mut self, deadline_ms: u64) -> Result<()> {
+        match self {
+            Self::Mock(inner) => inner.shutdown(deadline_ms).await.map_err(Into::into),
+            Self::Polymarket(inner) => inner.shutdown(deadline_ms).await.map_err(Into::into),
+        }
+    }
+}
+
+fn parse_ids(value: &str) -> Vec<String> {
+    value
+        .split(',')
+        .map(str::trim)
+        .filter(|v| !v.is_empty())
+        .map(ToString::to_string)
+        .collect()
+}
+
 fn parse_args() -> Result<AppConfig> {
     let mut cfg = AppConfig::default();
     let mut args = std::env::args().skip(1);
 
     while let Some(arg) = args.next() {
         match arg.as_str() {
+            "--source" => {
+                let value = args
+                    .next()
+                    .ok_or_else(|| anyhow!("--source requires a value"))?;
+                cfg.source = MarketSource::parse(&value)?;
+            }
+            "--market-ids" => {
+                let value = args
+                    .next()
+                    .ok_or_else(|| anyhow!("--market-ids requires a value"))?;
+                let parsed = parse_ids(&value);
+                if parsed.is_empty() {
+                    return Err(anyhow!("--market-ids must not be empty"));
+                }
+                cfg.market_ids = parsed;
+            }
+            "--ws-url" => {
+                cfg.market_ws_url = args
+                    .next()
+                    .ok_or_else(|| anyhow!("--ws-url requires a value"))?;
+            }
+            "--rest-url" => {
+                cfg.market_rest_url = args
+                    .next()
+                    .ok_or_else(|| anyhow!("--rest-url requires a value"))?;
+            }
             "--max-events" => {
                 let value = args
                     .next()
@@ -103,6 +191,12 @@ fn parse_args() -> Result<AppConfig> {
         }
     }
 
+    if matches!(cfg.source, MarketSource::Polymarket) && cfg.market_ids == ["market-1"] {
+        return Err(anyhow!(
+            "--source polymarket requires real token ids via --market-ids"
+        ));
+    }
+
     Ok(cfg)
 }
 
@@ -110,13 +204,17 @@ fn print_help() {
     println!(
         "Usage: cargo run -p app -- [options]\n\n\
          Options:\n\
-           --max-events <N>        Number of mock raw messages (default: 20)\n\
-           --event-delay-ms <MS>   Delay between mock messages (default: 50)\n\
+           --source <mock|polymarket>    Data source (default: mock)\n\
+           --market-ids <id1,id2>        Subscribed token/market ids\n\
+           --ws-url <URL>                Market websocket url\n\
+           --rest-url <URL>              REST snapshot base url\n\
+           --max-events <N>              Number of events to process before exit (default: 20)\n\
+           --event-delay-ms <MS>         Mock delay between messages (default: 50)\n\
            --simulate-disconnect-every <N>\n\
-                                   Inject a transient disconnect every N events (default: 0)\n\
-           --min-edge-bps <BPS>    Strategy threshold (default: 5)\n\
-           --fee-bps <BPS>         Paper fee in bps (default: 0)\n\
-           --output <PATH>         JSONL event output path (default: data/events.jsonl)\n"
+                                         Mock-only: inject a disconnect every N events (default: 0)\n\
+           --min-edge-bps <BPS>          Strategy threshold (default: 5)\n\
+           --fee-bps <BPS>               Paper fee in bps (default: 0)\n\
+           --output <PATH>               JSONL output path (default: data/events.jsonl)\n"
     );
 }
 
@@ -134,6 +232,41 @@ fn init_tracing() -> WorkerGuard {
     guard
 }
 
+fn build_runtime(run_id: &str, cfg: &AppConfig) -> IngestionRuntime {
+    match cfg.source {
+        MarketSource::Mock => {
+            let stream =
+                MockMarketStream::new(run_id.to_string(), cfg.event_delay_ms, cfg.max_events)
+                    .with_disconnect_every(cfg.simulate_disconnect_every);
+            let snapshot = MockSnapshotClient;
+            let ingestion = ResilientIngestion::new(
+                stream,
+                snapshot,
+                run_id.to_string(),
+                cfg.market_ids.clone(),
+                100,
+            );
+            IngestionRuntime::Mock(Box::new(ingestion))
+        }
+        MarketSource::Polymarket => {
+            let stream = PolymarketWsMarketStream::new(
+                run_id.to_string(),
+                cfg.market_ws_url.clone(),
+                cfg.market_ids.clone(),
+            );
+            let snapshot = PolymarketRestSnapshotClient::new(cfg.market_rest_url.clone());
+            let ingestion = ResilientIngestion::new(
+                stream,
+                snapshot,
+                run_id.to_string(),
+                cfg.market_ids.clone(),
+                500,
+            );
+            IngestionRuntime::Polymarket(Box::new(ingestion))
+        }
+    }
+}
+
 #[tokio::main]
 async fn main() -> Result<()> {
     let _guard = init_tracing();
@@ -142,25 +275,20 @@ async fn main() -> Result<()> {
 
     info!(
         run_id = %run_id,
+        source = ?cfg.source,
+        market_ids = ?cfg.market_ids,
         max_events = cfg.max_events,
         event_delay_ms = cfg.event_delay_ms,
         simulate_disconnect_every = cfg.simulate_disconnect_every,
         min_edge_bps = cfg.min_edge_bps,
         fee_bps = cfg.fee_bps,
+        ws_url = %cfg.market_ws_url,
+        rest_url = %cfg.market_rest_url,
         output = %cfg.output_path,
         "process_started"
     );
 
-    let stream = MockMarketStream::new(run_id.clone(), cfg.event_delay_ms, cfg.max_events)
-        .with_disconnect_every(cfg.simulate_disconnect_every);
-    let snapshot = MockSnapshotClient;
-    let mut ingestion = ResilientIngestion::new(
-        stream,
-        snapshot,
-        run_id.clone(),
-        "market-1".to_string(),
-        100,
-    );
+    let mut ingestion = build_runtime(&run_id, &cfg);
     let normalizer = SimpleEventNormalizer;
     let mut strategy = PlaceholderStrategy::new("placeholder_v1", cfg.min_edge_bps);
     let mut execution = PaperExecutionEngine::new(cfg.fee_bps, Decimal::new(10, 0));
@@ -184,7 +312,10 @@ async fn main() -> Result<()> {
         stats.raw_messages += 1;
         debug!(
             event_id = %raw.event_id,
+            source = ?raw.source,
             source_seq = ?raw.source_seq,
+            bid_levels = raw.book_bids.len(),
+            ask_levels = raw.book_asks.len(),
             "raw message received"
         );
 
@@ -225,6 +356,11 @@ async fn main() -> Result<()> {
                         .await?;
                 }
             }
+        }
+
+        if stats.raw_messages >= cfg.max_events {
+            info!(max_events = cfg.max_events, "max event threshold reached");
+            break;
         }
     }
 

@@ -18,6 +18,12 @@ pub type OutcomeId = String;
 pub type SourceSeq = u64;
 pub type IdempotencyKey = String;
 
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct OrderBookLevel {
+    pub price: Decimal,
+    pub size: Decimal,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum DataSource {
@@ -37,6 +43,8 @@ pub struct RawMarketMessage {
     pub last_trade: Option<Decimal>,
     pub bid_size: Option<Decimal>,
     pub ask_size: Option<Decimal>,
+    pub book_bids: Vec<OrderBookLevel>,
+    pub book_asks: Vec<OrderBookLevel>,
     pub source_seq: Option<SourceSeq>,
     pub recovery_applied: bool,
     pub ts_event_ms: i64,
@@ -57,6 +65,8 @@ pub struct MarketEvent {
     pub last_trade: Option<Decimal>,
     pub bid_size: Option<Decimal>,
     pub ask_size: Option<Decimal>,
+    pub book_bids: Vec<OrderBookLevel>,
+    pub book_asks: Vec<OrderBookLevel>,
     pub source_seq: Option<SourceSeq>,
     pub recovery_applied: bool,
     pub ts_event_ms: i64,
@@ -194,6 +204,12 @@ pub struct ReplayQuery {
 pub struct RawSnapshot {
     pub market_id: MarketId,
     pub ts_snapshot_ms: i64,
+    pub best_bid: Option<Decimal>,
+    pub best_ask: Option<Decimal>,
+    pub bid_size: Option<Decimal>,
+    pub ask_size: Option<Decimal>,
+    pub book_bids: Vec<OrderBookLevel>,
+    pub book_asks: Vec<OrderBookLevel>,
 }
 
 #[derive(Debug, Error)]

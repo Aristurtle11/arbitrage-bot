@@ -105,6 +105,8 @@ mod tests {
             last_trade: None,
             bid_size: None,
             ask_size: None,
+            book_bids: vec![],
+            book_asks: vec![],
             source_seq: Some(1),
             recovery_applied: false,
             ts_event_ms: 1,

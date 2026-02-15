@@ -9,3 +9,4 @@
 | --- | --- | --- |
 | [pre-commit.sh](pre-commit.sh) | L3 执行层 | 提交前增量检查（@Pos 存在性 + INDEX 同步 + 可选语义检查） |
 | [doc-audit.sh](doc-audit.sh) | L4 审计层 | 全量检查（@Pos、INDEX 覆盖、INDEX 幽灵引用、可选语义审计） |
+| [verify-ws-sync.sh](verify-ws-sync.sh) | 运行校验工具 | 一键对照 app 输出与官方 WS 直连输出，按 hash/字段一致性输出 PASS/FAIL |
