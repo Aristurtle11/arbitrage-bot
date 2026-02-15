@@ -18,8 +18,11 @@ use tracing::{debug, info, warn};
 
 pub struct MockMarketStream {
     connected: bool,
+    needs_reconnect: bool,
     cursor: usize,
     delay_ms: u64,
+    disconnect_every: Option<usize>,
+    injected_disconnect_points: HashSet<usize>,
     messages: Vec<RawMarketMessage>,
 }
 
@@ -62,10 +65,20 @@ impl MockMarketStream {
 
         Self {
             connected: false,
+            needs_reconnect: false,
             cursor: 0,
             delay_ms,
+            disconnect_every: None,
+            injected_disconnect_points: HashSet::new(),
             messages,
         }
+    }
+
+    pub fn with_disconnect_every(mut self, every: usize) -> Self {
+        if every > 0 {
+            self.disconnect_every = Some(every);
+        }
+        self
     }
 }
 
@@ -73,6 +86,7 @@ impl MockMarketStream {
 impl MarketStream for MockMarketStream {
     async fn connect(&mut self) -> Result<(), IngestionError> {
         self.connected = true;
+        self.needs_reconnect = false;
         info!("mock market stream connected");
         Ok(())
     }
@@ -84,8 +98,29 @@ impl MarketStream for MockMarketStream {
             ));
         }
 
+        if self.needs_reconnect {
+            return Err(IngestionError::Connection(
+                "mock stream requires reconnect".to_string(),
+            ));
+        }
+
         if self.cursor >= self.messages.len() {
             return Ok(None);
+        }
+
+        if let Some(every) = self.disconnect_every {
+            let disconnect_point = self.cursor;
+            if disconnect_point > 0
+                && disconnect_point < self.messages.len()
+                && disconnect_point.is_multiple_of(every)
+                && self.injected_disconnect_points.insert(disconnect_point)
+            {
+                self.connected = false;
+                self.needs_reconnect = true;
+                return Err(IngestionError::Connection(format!(
+                    "simulated transient disconnect at cursor {disconnect_point}"
+                )));
+            }
         }
 
         if self.delay_ms > 0 {
@@ -104,6 +139,7 @@ impl MarketStream for MockMarketStream {
 
     async fn shutdown(&mut self, _deadline_ms: u64) -> Result<(), IngestionError> {
         self.connected = false;
+        self.needs_reconnect = false;
         info!("mock market stream shutdown");
         Ok(())
     }
@@ -114,6 +150,7 @@ pub struct MockSnapshotClient;
 #[async_trait]
 impl SnapshotClient for MockSnapshotClient {
     async fn fetch_snapshot(&self, market_id: &str) -> Result<RawSnapshot, IngestionError> {
+        info!(market_id = market_id, "rest_snapshot_fetched");
         Ok(RawSnapshot {
             market_id: market_id.to_string(),
             ts_snapshot_ms: now_ms(),
@@ -148,6 +185,101 @@ impl MergeCoordinator {
         }
 
         Some(msg)
+    }
+}
+
+pub struct ResilientIngestion<S, C> {
+    stream: S,
+    snapshot: C,
+    merge: MergeCoordinator,
+    run_id: String,
+    market_id: String,
+    reconnect_backoff_ms: u64,
+    recovery_counter: u64,
+    last_source_seq: Option<u64>,
+}
+
+impl<S, C> ResilientIngestion<S, C>
+where
+    S: MarketStream + Send,
+    C: SnapshotClient + Send + Sync,
+{
+    pub fn new(
+        stream: S,
+        snapshot: C,
+        run_id: String,
+        market_id: String,
+        reconnect_backoff_ms: u64,
+    ) -> Self {
+        Self {
+            stream,
+            snapshot,
+            merge: MergeCoordinator::default(),
+            run_id,
+            market_id,
+            reconnect_backoff_ms,
+            recovery_counter: 0,
+            last_source_seq: None,
+        }
+    }
+
+    pub async fn connect(&mut self) -> Result<(), IngestionError> {
+        self.stream.connect().await
+    }
+
+    pub async fn next_ordered(&mut self) -> Result<Option<OrderedRawMessage>, IngestionError> {
+        loop {
+            match self.stream.next_message().await {
+                Ok(Some(msg)) => {
+                    if let Some(seq) = msg.source_seq {
+                        self.last_source_seq = Some(seq);
+                    }
+
+                    if let Some(ordered) = self.merge.accept(msg) {
+                        return Ok(Some(ordered));
+                    }
+                }
+                Ok(None) => return Ok(None),
+                Err(err) => {
+                    warn!(error = %err, "market stream error; reconnecting with fallback");
+                    sleep(Duration::from_millis(self.reconnect_backoff_ms)).await;
+                    self.stream.connect().await?;
+
+                    let snapshot = self.snapshot.fetch_snapshot(&self.market_id).await?;
+                    self.recovery_counter += 1;
+                    let recovery_event = RawMarketMessage {
+                        event_id: format!("rest-recovery-{}", self.recovery_counter),
+                        run_id: self.run_id.clone(),
+                        source: DataSource::Rest,
+                        market_id: snapshot.market_id,
+                        outcome_id: Some("yes".to_string()),
+                        best_bid: Some(Decimal::new(50, 2)),
+                        best_ask: Some(Decimal::new(51, 2)),
+                        last_trade: Some(Decimal::new(505, 3)),
+                        bid_size: Some(Decimal::new(10, 0)),
+                        ask_size: Some(Decimal::new(10, 0)),
+                        source_seq: None,
+                        recovery_applied: true,
+                        ts_event_ms: snapshot.ts_snapshot_ms,
+                        ts_ingest_ms: now_ms(),
+                    };
+
+                    info!(
+                        recovery_event_id = %recovery_event.event_id,
+                        source_seq = ?recovery_event.source_seq,
+                        "recovery event generated from rest snapshot"
+                    );
+
+                    if let Some(ordered) = self.merge.accept(recovery_event) {
+                        return Ok(Some(ordered));
+                    }
+                }
+            }
+        }
+    }
+
+    pub async fn shutdown(&mut self, deadline_ms: u64) -> Result<(), IngestionError> {
+        self.stream.shutdown(deadline_ms).await
     }
 }
 
@@ -223,5 +355,42 @@ mod tests {
 
         assert!(merge.accept(msg.clone()).is_some());
         assert!(merge.accept(msg).is_none());
+    }
+
+    #[tokio::test]
+    async fn resilient_ingestion_recovers_with_rest_event() {
+        let run_id = "run-recovery".to_string();
+        let stream = MockMarketStream::new(run_id.clone(), 0, 6).with_disconnect_every(3);
+        let snapshot = MockSnapshotClient;
+        let mut ingestion =
+            ResilientIngestion::new(stream, snapshot, run_id.clone(), "market-1".to_string(), 0);
+
+        ingestion.connect().await.expect("connect should succeed");
+
+        let mut seen_recovery = false;
+        let mut count = 0usize;
+        while let Some(msg) = ingestion
+            .next_ordered()
+            .await
+            .expect("next_ordered should succeed")
+        {
+            count += 1;
+            if matches!(msg.source, DataSource::Rest) && msg.recovery_applied {
+                seen_recovery = true;
+            }
+        }
+
+        assert!(
+            seen_recovery,
+            "should emit at least one recovery rest event"
+        );
+        assert!(
+            count >= 7,
+            "should include market messages plus recovery event"
+        );
+        ingestion
+            .shutdown(100)
+            .await
+            .expect("shutdown should succeed");
     }
 }

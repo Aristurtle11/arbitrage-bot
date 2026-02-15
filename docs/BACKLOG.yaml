@@ -27,7 +27,7 @@ items:
   - id: AB-002
     title: Build market data ingestion layer
     priority: P0
-    status: todo
+    status: done
     type: feature
     dependencies: [AB-001]
     scope:

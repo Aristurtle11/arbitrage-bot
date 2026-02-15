@@ -4,12 +4,14 @@
 //      【权力】 连接行情、策略、执行、存储四层并驱动运行。
 //      【约束】 当前仅运行 mock + paper 模式，不接入真实交易。
 
-use adapters_market::{MergeCoordinator, MockMarketStream, SimpleEventNormalizer};
+use adapters_market::{
+    MockMarketStream, MockSnapshotClient, ResilientIngestion, SimpleEventNormalizer,
+};
 use adapters_storage::JsonlEventStore;
 use anyhow::{anyhow, Result};
 use domain::{
-    EventNormalizer, EventStore, ExecutionContext, ExecutionEngine, MarketStream, NormalizeContext,
-    ReplayQuery, StoredEvent, Strategy, StrategyContext,
+    EventNormalizer, EventStore, ExecutionContext, ExecutionEngine, NormalizeContext, ReplayQuery,
+    StoredEvent, Strategy, StrategyContext,
 };
 use engine_execution::PaperExecutionEngine;
 use engine_strategy::PlaceholderStrategy;
@@ -23,6 +25,7 @@ use uuid::Uuid;
 struct AppConfig {
     max_events: usize,
     event_delay_ms: u64,
+    simulate_disconnect_every: usize,
     min_edge_bps: i64,
     fee_bps: i64,
     output_path: String,
@@ -33,6 +36,7 @@ impl Default for AppConfig {
         Self {
             max_events: 20,
             event_delay_ms: 50,
+            simulate_disconnect_every: 0,
             min_edge_bps: 5,
             fee_bps: 0,
             output_path: "data/events.jsonl".to_string(),
@@ -65,6 +69,12 @@ fn parse_args() -> Result<AppConfig> {
                     .next()
                     .ok_or_else(|| anyhow!("--event-delay-ms requires a value"))?;
                 cfg.event_delay_ms = value.parse::<u64>()?;
+            }
+            "--simulate-disconnect-every" => {
+                let value = args
+                    .next()
+                    .ok_or_else(|| anyhow!("--simulate-disconnect-every requires a value"))?;
+                cfg.simulate_disconnect_every = value.parse::<usize>()?;
             }
             "--min-edge-bps" => {
                 let value = args
@@ -102,6 +112,8 @@ fn print_help() {
          Options:\n\
            --max-events <N>        Number of mock raw messages (default: 20)\n\
            --event-delay-ms <MS>   Delay between mock messages (default: 50)\n\
+           --simulate-disconnect-every <N>\n\
+                                   Inject a transient disconnect every N events (default: 0)\n\
            --min-edge-bps <BPS>    Strategy threshold (default: 5)\n\
            --fee-bps <BPS>         Paper fee in bps (default: 0)\n\
            --output <PATH>         JSONL event output path (default: data/events.jsonl)\n"
@@ -132,14 +144,23 @@ async fn main() -> Result<()> {
         run_id = %run_id,
         max_events = cfg.max_events,
         event_delay_ms = cfg.event_delay_ms,
+        simulate_disconnect_every = cfg.simulate_disconnect_every,
         min_edge_bps = cfg.min_edge_bps,
         fee_bps = cfg.fee_bps,
         output = %cfg.output_path,
         "process_started"
     );
 
-    let mut stream = MockMarketStream::new(run_id.clone(), cfg.event_delay_ms, cfg.max_events);
-    let mut merge = MergeCoordinator::default();
+    let stream = MockMarketStream::new(run_id.clone(), cfg.event_delay_ms, cfg.max_events)
+        .with_disconnect_every(cfg.simulate_disconnect_every);
+    let snapshot = MockSnapshotClient;
+    let mut ingestion = ResilientIngestion::new(
+        stream,
+        snapshot,
+        run_id.clone(),
+        "market-1".to_string(),
+        100,
+    );
     let normalizer = SimpleEventNormalizer;
     let mut strategy = PlaceholderStrategy::new("placeholder_v1", cfg.min_edge_bps);
     let mut execution = PaperExecutionEngine::new(cfg.fee_bps, Decimal::new(10, 0));
@@ -157,9 +178,9 @@ async fn main() -> Result<()> {
 
     let mut stats = RunStats::default();
 
-    stream.connect().await?;
+    ingestion.connect().await?;
 
-    while let Some(raw) = stream.next_message().await? {
+    while let Some(raw) = ingestion.next_ordered().await? {
         stats.raw_messages += 1;
         debug!(
             event_id = %raw.event_id,
@@ -167,11 +188,7 @@ async fn main() -> Result<()> {
             "raw message received"
         );
 
-        let Some(ordered) = merge.accept(raw) else {
-            continue;
-        };
-
-        let market_events = normalizer.normalize(ordered, &normalize_ctx)?;
+        let market_events = normalizer.normalize(raw, &normalize_ctx)?;
         for market_event in market_events {
             stats.market_events += 1;
             store
@@ -211,7 +228,7 @@ async fn main() -> Result<()> {
         }
     }
 
-    stream.shutdown(2_000).await?;
+    ingestion.shutdown(2_000).await?;
     execution.shutdown(2_000).await?;
     store.flush(5_000).await?;
 

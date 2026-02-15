@@ -35,6 +35,9 @@ cargo run -p app -- --max-events 20 --event-delay-ms 20 --min-edge-bps 5 --outpu
 
 # 5) 打开 debug 日志（可选，排障用）
 RUST_LOG=debug cargo run -p app -- --max-events 10 --event-delay-ms 10
+
+# 6) 模拟断线并验证 REST fallback（每 5 条触发一次瞬时断线）
+RUST_LOG=debug cargo run -p app -- --max-events 20 --simulate-disconnect-every 5 --event-delay-ms 10
 ```
 
 ## Quick Notes

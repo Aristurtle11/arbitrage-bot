@@ -6,5 +6,4 @@
 
 | 成员 | 地位 | 功能 |
 | --- | --- | --- |
-| [events.jsonl](events.jsonl) | 运行输出样例 | 默认运行生成的事件存储结果 |
-| [events_debug.jsonl](events_debug.jsonl) | 调试输出样例 | debug 级别运行生成的事件结果 |
+| `*.jsonl` | 运行产物 | 本地运行生成的事件存储结果（按命令参数动态命名） |
