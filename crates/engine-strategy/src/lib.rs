@@ -1,13 +1,131 @@
 // @Input 依赖: [domain 事件模型与 Strategy trait]
-// @Output 提供: [占位机会检测策略实现]
+// @Output 提供: [MarketStateStore 状态聚合器与占位机会检测策略实现]
 // @Pos 【身份】 策略引擎层 MVP 占位实现。
-//      【权力】 从行情事件生成机会事件。
+//      【权力】 聚合快照+增量行情状态，并从状态化事件生成机会事件。
 //      【约束】 当前仅用于流程打通，不代表真实套利逻辑。
 
 use domain::{now_ms, MarketEvent, OpportunityEvent, Strategy, StrategyContext, StrategyError};
 use num_traits::ToPrimitive;
 use rust_decimal::Decimal;
+use std::collections::HashMap;
 use tracing::debug;
+
+#[derive(Debug, Clone)]
+pub struct MarketState {
+    pub market_id: String,
+    pub outcome_id: Option<String>,
+    pub best_bid: Option<Decimal>,
+    pub best_ask: Option<Decimal>,
+    pub last_trade: Option<Decimal>,
+    pub bid_size: Option<Decimal>,
+    pub ask_size: Option<Decimal>,
+    pub book_bids: Vec<domain::OrderBookLevel>,
+    pub book_asks: Vec<domain::OrderBookLevel>,
+    pub last_event_id: String,
+    pub last_ts_event_ms: i64,
+    pub seen_events: u64,
+}
+
+impl MarketState {
+    fn from_event(event: &MarketEvent) -> Self {
+        Self {
+            market_id: event.market_id.clone(),
+            outcome_id: event.outcome_id.clone(),
+            best_bid: event.best_bid,
+            best_ask: event.best_ask,
+            last_trade: event.last_trade,
+            bid_size: event.bid_size,
+            ask_size: event.ask_size,
+            book_bids: event.book_bids.clone(),
+            book_asks: event.book_asks.clone(),
+            last_event_id: event.event_id.clone(),
+            last_ts_event_ms: event.ts_event_ms,
+            seen_events: 1,
+        }
+    }
+}
+
+#[derive(Debug, Default)]
+pub struct MarketStateStore {
+    states: HashMap<String, MarketState>,
+}
+
+impl MarketStateStore {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    pub fn state(&self, market_id: &str) -> Option<&MarketState> {
+        self.states.get(market_id)
+    }
+
+    pub fn apply_event(&mut self, event: &MarketEvent) -> MarketEvent {
+        let state = self
+            .states
+            .entry(event.market_id.clone())
+            .or_insert_with(|| MarketState::from_event(event));
+
+        if state.seen_events > 1 || state.last_event_id != event.event_id {
+            if let Some(outcome_id) = event.outcome_id.clone() {
+                state.outcome_id = Some(outcome_id);
+            }
+            if let Some(best_bid) = event.best_bid {
+                state.best_bid = Some(best_bid);
+            }
+            if let Some(best_ask) = event.best_ask {
+                state.best_ask = Some(best_ask);
+            }
+            if let Some(last_trade) = event.last_trade {
+                state.last_trade = Some(last_trade);
+            }
+            if let Some(bid_size) = event.bid_size {
+                state.bid_size = Some(bid_size);
+            }
+            if let Some(ask_size) = event.ask_size {
+                state.ask_size = Some(ask_size);
+            }
+            if !event.book_bids.is_empty() {
+                state.book_bids = event.book_bids.clone();
+            }
+            if !event.book_asks.is_empty() {
+                state.book_asks = event.book_asks.clone();
+            }
+            state.last_event_id = event.event_id.clone();
+            state.last_ts_event_ms = event.ts_event_ms;
+            state.seen_events += 1;
+        }
+
+        MarketEvent {
+            event_id: event.event_id.clone(),
+            run_id: event.run_id.clone(),
+            source: event.source.clone(),
+            market_id: event.market_id.clone(),
+            outcome_id: event
+                .outcome_id
+                .clone()
+                .or_else(|| state.outcome_id.clone()),
+            best_bid: event.best_bid.or(state.best_bid),
+            best_ask: event.best_ask.or(state.best_ask),
+            last_trade: event.last_trade.or(state.last_trade),
+            bid_size: event.bid_size.or(state.bid_size),
+            ask_size: event.ask_size.or(state.ask_size),
+            book_bids: if event.book_bids.is_empty() {
+                state.book_bids.clone()
+            } else {
+                event.book_bids.clone()
+            },
+            book_asks: if event.book_asks.is_empty() {
+                state.book_asks.clone()
+            } else {
+                event.book_asks.clone()
+            },
+            source_seq: event.source_seq,
+            recovery_applied: event.recovery_applied,
+            ts_event_ms: event.ts_event_ms,
+            ts_ingest_ms: event.ts_ingest_ms,
+        }
+    }
+}
 
 pub struct PlaceholderStrategy {
     strategy_id: String,
@@ -123,5 +241,63 @@ mod tests {
             .expect("strategy should succeed");
 
         assert_eq!(out.len(), 1);
+    }
+
+    #[test]
+    fn market_state_store_hydrates_incremental_event() {
+        let mut store = MarketStateStore::new();
+        let snapshot = MarketEvent {
+            event_id: "snapshot-1".to_string(),
+            run_id: "run1".to_string(),
+            source: DataSource::Rest,
+            market_id: "m1".to_string(),
+            outcome_id: Some("yes".to_string()),
+            best_bid: Some(Decimal::new(45, 2)),
+            best_ask: Some(Decimal::new(55, 2)),
+            last_trade: None,
+            bid_size: Some(Decimal::new(10, 0)),
+            ask_size: Some(Decimal::new(12, 0)),
+            book_bids: vec![domain::OrderBookLevel {
+                price: Decimal::new(45, 2),
+                size: Decimal::new(10, 0),
+            }],
+            book_asks: vec![domain::OrderBookLevel {
+                price: Decimal::new(55, 2),
+                size: Decimal::new(12, 0),
+            }],
+            source_seq: None,
+            recovery_applied: false,
+            ts_event_ms: 1,
+            ts_ingest_ms: 2,
+        };
+        let _hydrated_snapshot = store.apply_event(&snapshot);
+
+        let incremental = MarketEvent {
+            event_id: "delta-1".to_string(),
+            run_id: "run1".to_string(),
+            source: DataSource::Ws,
+            market_id: "m1".to_string(),
+            outcome_id: None,
+            best_bid: Some(Decimal::new(46, 2)),
+            best_ask: Some(Decimal::new(56, 2)),
+            last_trade: Some(Decimal::new(56, 2)),
+            bid_size: None,
+            ask_size: Some(Decimal::new(9, 0)),
+            book_bids: vec![],
+            book_asks: vec![],
+            source_seq: None,
+            recovery_applied: false,
+            ts_event_ms: 3,
+            ts_ingest_ms: 4,
+        };
+
+        let hydrated = store.apply_event(&incremental);
+        assert_eq!(hydrated.best_bid, Some(Decimal::new(46, 2)));
+        assert_eq!(hydrated.best_ask, Some(Decimal::new(56, 2)));
+        assert_eq!(hydrated.ask_size, Some(Decimal::new(9, 0)));
+        assert_eq!(hydrated.bid_size, Some(Decimal::new(10, 0)));
+        assert_eq!(hydrated.book_bids.len(), 1);
+        assert_eq!(hydrated.book_asks.len(), 1);
+        assert_eq!(hydrated.outcome_id.as_deref(), Some("yes"));
     }
 }

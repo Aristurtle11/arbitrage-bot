@@ -5,5 +5,5 @@
 
 | 成员 | 地位 | 功能 |
 | --- | --- | --- |
-| [Cargo.toml](Cargo.toml) | crate 配置 | 声明 app 依赖 |
-| [src/INDEX.md](src/INDEX.md) | 源码索引 | main 入口、source 切换与运行时编排 |
+| [Cargo.toml](Cargo.toml) | crate 配置 | 声明 app 依赖（含 slug 自动解析所需 HTTP 依赖） |
+| [src/INDEX.md](src/INDEX.md) | 源码索引 | main 入口、source/slug 解析、`MarketStateStore` 接入与运行时编排 |

@@ -1,5 +1,5 @@
 // @Input 依赖: [workspace 各层 crate, 运行参数, 环境变量 RUST_LOG]
-// @Output 提供: [可执行 MVP 端到端流程与结构化运行日志]
+// @Output 提供: [可执行 MVP 端到端流程（含市场状态聚合）与结构化运行日志]
 // @Pos 【身份】 应用编排入口，负责生命周期、管道调度与汇总输出。
 //      【权力】 连接 mock/real 行情源、策略、执行、存储四层并驱动运行。
 //      【约束】 当前仅运行公开行情与 paper 模式，不接入私有交易权限。
@@ -15,12 +15,17 @@ use domain::{
     StoredEvent, Strategy, StrategyContext,
 };
 use engine_execution::PaperExecutionEngine;
-use engine_strategy::PlaceholderStrategy;
+use engine_strategy::{MarketStateStore, PlaceholderStrategy};
+use reqwest::Client;
 use rust_decimal::Decimal;
+use serde::Deserialize;
+use std::collections::HashSet;
 use tracing::{debug, info};
 use tracing_appender::non_blocking::WorkerGuard;
 use tracing_subscriber::EnvFilter;
 use uuid::Uuid;
+
+const GAMMA_MARKETS_URL: &str = "https://gamma-api.polymarket.com/markets";
 
 #[derive(Debug, Clone)]
 enum MarketSource {
@@ -42,6 +47,7 @@ impl MarketSource {
 struct AppConfig {
     source: MarketSource,
     market_ids: Vec<String>,
+    market_slug: Option<String>,
     market_ws_url: String,
     market_rest_url: String,
     max_events: usize,
@@ -57,6 +63,7 @@ impl Default for AppConfig {
         Self {
             source: MarketSource::Mock,
             market_ids: vec!["market-1".to_string()],
+            market_slug: None,
             market_ws_url: "wss://ws-subscriptions-clob.polymarket.com/ws/market".to_string(),
             market_rest_url: "https://clob.polymarket.com".to_string(),
             max_events: 20,
@@ -67,6 +74,24 @@ impl Default for AppConfig {
             output_path: "data/events.jsonl".to_string(),
         }
     }
+}
+
+#[derive(Debug, Deserialize)]
+struct GammaMarketRecord {
+    slug: String,
+    #[serde(default)]
+    question: Option<String>,
+    #[serde(default)]
+    outcomes: Option<String>,
+    #[serde(rename = "clobTokenIds", default)]
+    clob_token_ids: Option<String>,
+}
+
+#[derive(Debug)]
+struct ResolvedMarket {
+    question: String,
+    outcomes: Vec<String>,
+    market_ids: Vec<String>,
 }
 
 #[derive(Default)]
@@ -114,9 +139,94 @@ fn parse_ids(value: &str) -> Vec<String> {
         .collect()
 }
 
+fn parse_embedded_json_string_array(raw: &str, field_name: &str) -> Result<Vec<String>> {
+    let parsed: Vec<String> = serde_json::from_str(raw)
+        .map_err(|e| anyhow!("invalid {field_name} json string array: {e}"))?;
+
+    let values: Vec<String> = parsed
+        .into_iter()
+        .map(|v| v.trim().to_string())
+        .filter(|v| !v.is_empty())
+        .collect();
+
+    if values.is_empty() {
+        return Err(anyhow!("{field_name} is empty"));
+    }
+
+    Ok(values)
+}
+
+fn resolve_market_from_records(
+    records: &[GammaMarketRecord],
+    slug: &str,
+) -> Result<ResolvedMarket> {
+    let selected = records
+        .iter()
+        .find(|record| record.slug == slug)
+        .ok_or_else(|| anyhow!("market slug not found: {slug}"))?;
+
+    let token_ids_raw = selected
+        .clob_token_ids
+        .as_deref()
+        .ok_or_else(|| anyhow!("market {slug} missing clobTokenIds"))?;
+    let mut token_ids = parse_embedded_json_string_array(token_ids_raw, "clobTokenIds")?;
+
+    let outcomes = match selected.outcomes.as_deref() {
+        Some(raw) => parse_embedded_json_string_array(raw, "outcomes").unwrap_or_default(),
+        None => Vec::new(),
+    };
+
+    let mut seen = HashSet::new();
+    token_ids.retain(|id| seen.insert(id.clone()));
+
+    if token_ids.is_empty() {
+        return Err(anyhow!("market {slug} has no valid token ids"));
+    }
+
+    Ok(ResolvedMarket {
+        question: selected
+            .question
+            .clone()
+            .unwrap_or_else(|| slug.to_string()),
+        outcomes,
+        market_ids: token_ids,
+    })
+}
+
+async fn resolve_market_ids_from_slug(slug: &str) -> Result<ResolvedMarket> {
+    let client = Client::new();
+    let response = client
+        .get(GAMMA_MARKETS_URL)
+        .query(&[
+            ("slug", slug),
+            ("limit", "20"),
+            ("active", "true"),
+            ("closed", "false"),
+        ])
+        .send()
+        .await
+        .map_err(|e| anyhow!("gamma market query failed for slug={slug}: {e}"))?;
+
+    if !response.status().is_success() {
+        return Err(anyhow!(
+            "gamma market query failed for slug={slug} with status {}",
+            response.status()
+        ));
+    }
+
+    let records: Vec<GammaMarketRecord> = response
+        .json()
+        .await
+        .map_err(|e| anyhow!("invalid gamma response for slug={slug}: {e}"))?;
+
+    resolve_market_from_records(&records, slug)
+}
+
 fn parse_args() -> Result<AppConfig> {
     let mut cfg = AppConfig::default();
     let mut args = std::env::args().skip(1);
+    let mut market_ids_set = false;
+    let mut market_slug_set = false;
 
     while let Some(arg) = args.next() {
         match arg.as_str() {
@@ -135,6 +245,14 @@ fn parse_args() -> Result<AppConfig> {
                     return Err(anyhow!("--market-ids must not be empty"));
                 }
                 cfg.market_ids = parsed;
+                market_ids_set = true;
+            }
+            "--market-slug" => {
+                cfg.market_slug = Some(
+                    args.next()
+                        .ok_or_else(|| anyhow!("--market-slug requires a value"))?,
+                );
+                market_slug_set = true;
             }
             "--ws-url" => {
                 cfg.market_ws_url = args
@@ -191,10 +309,21 @@ fn parse_args() -> Result<AppConfig> {
         }
     }
 
-    if matches!(cfg.source, MarketSource::Polymarket) && cfg.market_ids == ["market-1"] {
-        return Err(anyhow!(
-            "--source polymarket requires real token ids via --market-ids"
-        ));
+    if matches!(cfg.source, MarketSource::Mock) && cfg.market_slug.is_some() {
+        return Err(anyhow!("--market-slug requires --source polymarket"));
+    }
+
+    if matches!(cfg.source, MarketSource::Polymarket) {
+        if market_slug_set && market_ids_set {
+            return Err(anyhow!(
+                "use either --market-ids or --market-slug for polymarket source"
+            ));
+        }
+        if !market_slug_set && !market_ids_set {
+            return Err(anyhow!(
+                "--source polymarket requires --market-ids or --market-slug"
+            ));
+        }
     }
 
     Ok(cfg)
@@ -206,6 +335,7 @@ fn print_help() {
          Options:\n\
            --source <mock|polymarket>    Data source (default: mock)\n\
            --market-ids <id1,id2>        Subscribed token/market ids\n\
+           --market-slug <slug>          Resolve slug to all outcome token ids (polymarket)\n\
            --ws-url <URL>                Market websocket url\n\
            --rest-url <URL>              REST snapshot base url\n\
            --max-events <N>              Number of events to process before exit (default: 20)\n\
@@ -270,12 +400,28 @@ fn build_runtime(run_id: &str, cfg: &AppConfig) -> IngestionRuntime {
 #[tokio::main]
 async fn main() -> Result<()> {
     let _guard = init_tracing();
-    let cfg = parse_args()?;
+    let mut cfg = parse_args()?;
+
+    if matches!(cfg.source, MarketSource::Polymarket) {
+        if let Some(slug) = cfg.market_slug.clone() {
+            let resolved = resolve_market_ids_from_slug(&slug).await?;
+            info!(
+                market_slug = %slug,
+                question = %resolved.question,
+                outcomes = ?resolved.outcomes,
+                resolved_market_ids = ?resolved.market_ids,
+                "market slug resolved"
+            );
+            cfg.market_ids = resolved.market_ids;
+        }
+    }
+
     let run_id = Uuid::new_v4().to_string();
 
     info!(
         run_id = %run_id,
         source = ?cfg.source,
+        market_slug = ?cfg.market_slug,
         market_ids = ?cfg.market_ids,
         max_events = cfg.max_events,
         event_delay_ms = cfg.event_delay_ms,
@@ -291,6 +437,7 @@ async fn main() -> Result<()> {
     let mut ingestion = build_runtime(&run_id, &cfg);
     let normalizer = SimpleEventNormalizer;
     let mut strategy = PlaceholderStrategy::new("placeholder_v1", cfg.min_edge_bps);
+    let mut market_state = MarketStateStore::new();
     let mut execution = PaperExecutionEngine::new(cfg.fee_bps, Decimal::new(10, 0));
     let store = JsonlEventStore::new(&cfg.output_path).await?;
 
@@ -326,7 +473,18 @@ async fn main() -> Result<()> {
                 .append(&StoredEvent::from_market(&run_id, &market_event))
                 .await?;
 
-            let opportunities = strategy.on_market_event(&market_event, &strategy_ctx)?;
+            let strategy_event = market_state.apply_event(&market_event);
+            debug!(
+                event_id = %strategy_event.event_id,
+                market_id = %strategy_event.market_id,
+                state_bid_levels = strategy_event.book_bids.len(),
+                state_ask_levels = strategy_event.book_asks.len(),
+                state_best_bid = ?strategy_event.best_bid,
+                state_best_ask = ?strategy_event.best_ask,
+                "market state updated"
+            );
+
+            let opportunities = strategy.on_market_event(&strategy_event, &strategy_ctx)?;
             for opp in opportunities {
                 stats.opportunities += 1;
                 info!(
@@ -397,4 +555,40 @@ async fn main() -> Result<()> {
     );
 
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn resolve_market_from_records_extracts_token_ids() {
+        let records = vec![GammaMarketRecord {
+            slug: "my-market".to_string(),
+            question: Some("Q".to_string()),
+            outcomes: Some("[\"Yes\",\"No\"]".to_string()),
+            clob_token_ids: Some("[\"id-yes\",\"id-no\"]".to_string()),
+        }];
+
+        let resolved = resolve_market_from_records(&records, "my-market").expect("must resolve");
+        assert_eq!(
+            resolved.market_ids,
+            vec!["id-yes".to_string(), "id-no".to_string()]
+        );
+        assert_eq!(resolved.outcomes, vec!["Yes".to_string(), "No".to_string()]);
+    }
+
+    #[test]
+    fn resolve_market_from_records_rejects_unknown_slug() {
+        let records = vec![GammaMarketRecord {
+            slug: "other-market".to_string(),
+            question: None,
+            outcomes: Some("[\"Yes\",\"No\"]".to_string()),
+            clob_token_ids: Some("[\"id-yes\",\"id-no\"]".to_string()),
+        }];
+
+        let err = resolve_market_from_records(&records, "missing-market")
+            .expect_err("should fail on unknown slug");
+        assert!(err.to_string().contains("market slug not found"));
+    }
 }

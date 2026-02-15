@@ -11,7 +11,10 @@ adapters-storage = { path = "../adapters-storage" }
 domain = { path = "../domain" }
 engine-execution = { path = "../engine-execution" }
 engine-strategy = { path = "../engine-strategy" }
+reqwest.workspace = true
 rust_decimal.workspace = true
+serde.workspace = true
+serde_json.workspace = true
 tokio.workspace = true
 tracing.workspace = true
 tracing-appender.workspace = true

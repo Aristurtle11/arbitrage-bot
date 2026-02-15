@@ -6,4 +6,4 @@
 | 成员 | 地位 | 功能 |
 | --- | --- | --- |
 | [Cargo.toml](Cargo.toml) | crate 配置 | 声明策略层依赖 |
-| [src/INDEX.md](src/INDEX.md) | 源码索引 | 占位策略实现 |
+| [src/INDEX.md](src/INDEX.md) | 源码索引 | 行情状态聚合（`MarketStateStore`）与占位策略实现 |

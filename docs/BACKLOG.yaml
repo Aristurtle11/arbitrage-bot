@@ -1,7 +1,7 @@
 meta:
   project_name: Arbitrage Bot
   version: "0.1"
-  updated_at: "2026-02-14"
+  updated_at: "2026-02-15"
   source_of_truth: "docs/PROJECT_CHARTER.md"
 
 items:
@@ -74,6 +74,44 @@ items:
       - App can switch between mock and polymarket sources via runtime args
       - Reconnect path emits recovery events built from REST snapshots
       - JSONL output includes orderbook depth fields for replay/inspection
+    dod:
+      - cargo fmt --all --check
+      - cargo clippy --all-targets --all-features -- -D warnings
+      - cargo test --all
+
+  - id: AB-011
+    title: Add market state aggregation baseline
+    priority: P0
+    status: done
+    type: feature
+    dependencies: [AB-010]
+    scope:
+      - Add in-memory market state store to merge snapshot and incremental updates
+      - Feed hydrated market state events into strategy evaluation
+      - Add unit tests for state hydration behavior
+    acceptance_criteria:
+      - Strategy receives market events with state fallback for missing fields
+      - Snapshot depth is preserved across subsequent incremental updates
+      - App debug logs include market state update diagnostics
+    dod:
+      - cargo fmt --all --check
+      - cargo clippy --all-targets --all-features -- -D warnings
+      - cargo test --all
+
+  - id: AB-012
+    title: Add market slug resolver for Polymarket subscriptions
+    priority: P1
+    status: done
+    type: feature
+    dependencies: [AB-010]
+    scope:
+      - Add `--market-slug` runtime argument for app
+      - Resolve slug via Gamma markets API into all outcome token ids
+      - Log resolved question/outcomes/token ids before startup
+    acceptance_criteria:
+      - Polymarket source accepts either `--market-ids` or `--market-slug`
+      - Slug resolution returns all outcome token ids for target market
+      - Startup logs include resolved market metadata for verification
     dod:
       - cargo fmt --all --check
       - cargo clippy --all-targets --all-features -- -D warnings

@@ -4,7 +4,7 @@
 - version: 0.2
 - status: draft
 - owner: dzc
-- updated_at: 2026-02-14
+- updated_at: 2026-02-15
 - source_of_truth: `docs/PROJECT_CHARTER.md`
 
 ## 1. Goal
@@ -115,6 +115,22 @@
 | `ask_size` | `Size?` | 卖一数量 |
 | `book_bids` | `OrderBookLevel[]` | 买盘全量档位 |
 | `book_asks` | `OrderBookLevel[]` | 卖盘全量档位 |
+
+### 4.7 MarketState
+| Field | Type | Description |
+| --- | --- | --- |
+| `market_id` | `MarketId` | 状态对应市场 |
+| `outcome_id` | `OutcomeId?` | 最新 outcome 标识 |
+| `best_bid` | `Price?` | 最新买一价格 |
+| `best_ask` | `Price?` | 最新卖一价格 |
+| `last_trade` | `Price?` | 最近一笔变动对应价格 |
+| `bid_size` | `Size?` | 最新买一数量 |
+| `ask_size` | `Size?` | 最新卖一数量 |
+| `book_bids` | `OrderBookLevel[]` | 最近可用买盘深度 |
+| `book_asks` | `OrderBookLevel[]` | 最近可用卖盘深度 |
+| `last_event_id` | `EventId` | 驱动本状态的最后事件 |
+| `last_ts_event_ms` | `TsMs` | 最后事件时间 |
+| `seen_events` | `u64` | 聚合器处理事件计数 |
 
 ## 5. Invariants
 - I1: `best_bid <= best_ask`（若两者同时存在）。

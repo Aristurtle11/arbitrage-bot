@@ -4,7 +4,7 @@
 - version: 0.2
 - status: draft
 - owner: dzc
-- updated_at: 2026-02-14
+- updated_at: 2026-02-15
 - source_of_truth: `docs/PROJECT_CHARTER.md`
 
 ## 1. Goal
@@ -35,6 +35,9 @@ MVP 的重点是可追踪、可测试、可扩展，不是策略收益最大化�
                                 MarketEvent Bus
                                       |
                                       v
+                               MarketState Store
+                                      |
+                                      v
                                 Strategy Engine
                                       |
                                       v
@@ -56,7 +59,8 @@ MVP 的重点是可追踪、可测试、可扩展，不是策略收益最大化�
 | Ingestion Adapter | 连接 WS/REST 并管理重连、补全 | Raw WS msg, REST snapshot | RawMarketMessage |
 | MergeCoordinator | 执行补洞、去重、重排与窗口关闭 | RawMarketMessage | OrderedRawMessage |
 | Normalizer | 统一不同来源消息格式 | OrderedRawMessage | `MarketEvent` |
-| Strategy Engine | 运行策略接口并生成机会事件 | `MarketEvent` | `OpportunityEvent` |
+| MarketState Store | 聚合快照与增量消息，维护最新盘口状态 | `MarketEvent` | Hydrated `MarketEvent` |
+| Strategy Engine | 运行策略接口并生成机会事件 | Hydrated `MarketEvent` | `OpportunityEvent` |
 | Paper Execution Engine | 模拟订单与成交状态机 | `OpportunityEvent` | `ExecutionEvent` |
 | Event Store | 持久化事件与回放索引 | Domain events | Query / replay stream |
 | Observability Layer | 输出日志与最小指标 | Runtime signals | Logs / metrics |

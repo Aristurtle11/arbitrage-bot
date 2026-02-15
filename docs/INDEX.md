@@ -8,6 +8,8 @@
 - 当前已进入 Rust workspace 可运行阶段，文档同步反映 MVP mock 流程与工程门禁。
 - 当前 backlog 已更新 ingestion 里程碑：`AB-002` 完成并纳入断线重连 + REST fallback 路径。
 - 当前已补充真实 endpoint adapter 基线：公开 Polymarket WS + REST /book fallback（`AB-010`）。
+- 当前已补充市场状态聚合基线：`MarketStateStore` 对快照+增量事件做状态补全并喂给策略（`AB-011`）。
+- 当前已补充按 `market slug` 自动订阅能力：运行时可解析全部 outcome token ids（`AB-012`）。
 
 | 成员 | 地位 | 功能 |
 | --- | --- | --- |

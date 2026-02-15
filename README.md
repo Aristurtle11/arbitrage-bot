@@ -47,6 +47,13 @@ RUST_LOG=info cargo run -p app -- \
   --ws-url wss://ws-subscriptions-clob.polymarket.com/ws/market \
   --rest-url https://clob.polymarket.com \
   --output data/events_polymarket.jsonl
+
+# 8) 按市场 slug 自动解析并订阅全部 outcome token（更易读）
+RUST_LOG=info cargo run -p app -- \
+  --source polymarket \
+  --market-slug will-trump-deport-less-than-250000 \
+  --max-events 10 \
+  --output data/events_polymarket_slug.jsonl
 ```
 
 ## Quick Notes
@@ -54,3 +61,4 @@ RUST_LOG=info cargo run -p app -- \
 - Market scope for MVP: limited markets only, no full-market scan
 - Event output: `data/events.jsonl`
 - Real endpoint adapter: Polymarket public WS + REST fallback
+- Slug helper: `--market-slug` 可自动解析 market 的全部 outcome token ids

@@ -4,7 +4,7 @@
 - version: 0.2
 - status: draft
 - owner: dzc
-- updated_at: 2026-02-14
+- updated_at: 2026-02-15
 - source_of_truth: `docs/ARCHITECTURE.md`
 
 ## 1. Goal
@@ -68,6 +68,7 @@ pub trait EventStore {
 - C5: 优雅停机时，调用顺序 MUST 为 `MarketStream.shutdown -> ExecutionEngine.shutdown -> EventStore.flush`。
 - C6: 任意 `shutdown/flush` 超时 MUST 返回明确错误码并记录剩余积压量。
 - C7: `SnapshotClient.fetch_snapshot` 返回值 MUST 包含全量订单簿层级（`book_bids/book_asks`）与买一卖一字段。
+- C8: Strategy 输入流 SHOULD 经过 `MarketStateStore` 补全，使增量事件可回退到最近快照状态。
 
 ## 5. Timeout and Retry Baseline
 | Interface | Timeout | Retry |
