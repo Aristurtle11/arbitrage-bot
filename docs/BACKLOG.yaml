@@ -4,6 +4,61 @@ meta:
   updated_at: "2026-02-15"
   source_of_truth: "docs/PROJECT_CHARTER.md"
 
+process_stages:
+  - id: PS-0
+    name: Foundation Baseline
+    status: done
+    objective: 建立可运行工程基线（公开行情接入、状态聚合、治理与文档体系）。
+    items: [AB-001, AB-002, AB-006, AB-008, AB-010, AB-011, AB-012]
+    stage_exit_criteria:
+      - Foundation items are all marked done
+      - Mock and public Polymarket runs are both executable
+
+  - id: PS-1
+    name: Data Correctness Gate
+    status: done
+    objective: 在策略开发前证明“解析语义正确”，而不只验证原始数据同步。
+    items: [AB-013]
+    stage_exit_criteria:
+      - Parser schema checks and orderbook invariants are enforced
+      - Replay determinism and WS/REST sampled parity checks pass
+
+  - id: PS-2
+    name: Strategy and Paper Pipeline
+    status: in_progress
+    objective: 产出稳定 OpportunityEvent 并打通 paper execution 事件链。
+    items: [AB-003, AB-004]
+    stage_exit_criteria:
+      - MarketEvent -> OpportunityEvent -> ExecutionEvent is E2E runnable
+      - PnL-related paper events are persisted for replay
+
+  - id: PS-3
+    name: MVP Observability Baseline
+    status: pending
+    objective: 在不依赖控制台实时日志的前提下建立基础运行可观测性。
+    items: [AB-005]
+    stage_exit_criteria:
+      - Structured lifecycle logs and heartbeat are queryable
+      - Local runbook and smoke checks are available
+
+  - id: PS-4
+    name: Cloud Ops Readiness
+    status: pending
+    objective: 使用现成监控栈完成云端运营可观测性（近 live 阶段再完成）。
+    items: [AB-014]
+    stage_exit_criteria:
+      - Runtime and PnL metrics are externally scrapeable
+      - Alerting and cloud incident runbook are in place
+
+  - id: PS-5
+    name: Governance Evolution
+    status: pending
+    objective: 持续保持分形治理与文档演进纪律。
+    items: [AB-007, AB-009]
+    stage_exit_criteria:
+      - Fractal checks remain green as modules expand
+      - Breaking changes always include ADR and migration notes
+
 items:
   - id: AB-001
     title: Initialize Rust workspace baseline
@@ -47,7 +102,7 @@ items:
     priority: P0
     status: todo
     type: feature
-    dependencies: [AB-002]
+    dependencies: [AB-011, AB-013]
     scope:
       - Define strategy interface and execution context
       - Add placeholder strategy implementation
@@ -117,6 +172,28 @@ items:
       - cargo clippy --all-targets --all-features -- -D warnings
       - cargo test --all
 
+  - id: AB-013
+    title: Add data correctness gate (parser + semantic + replay)
+    priority: P0
+    status: done
+    type: reliability
+    dependencies: [AB-011]
+    scope:
+      - Add schema/field validation for normalized market events
+      - Add orderbook invariant checks (price range, non-negative size, best bid/ask consistency)
+      - Add deterministic replay test for normalized outputs from identical raw input
+      - Add sampled WS-vs-REST top-of-book verification script for public markets
+    acceptance_criteria:
+      - Invalid payloads are rejected with categorized errors and data-quality counters
+      - Invariant violations are emitted as explicit data integrity events
+      - Replay with identical input produces identical normalized output sequence
+      - Verifier script emits timestamp-windowed match/mismatch summary
+    dod:
+      - cargo fmt --all --check
+      - cargo clippy --all-targets --all-features -- -D warnings
+      - cargo test --all
+      - verifier usage documented in README
+
   - id: AB-004
     title: Implement paper trading execution pipeline
     priority: P0
@@ -136,15 +213,15 @@ items:
       - Integration test for end-to-end pipeline
 
   - id: AB-005
-    title: Add observability and runtime stability checks
+    title: Add MVP observability and runtime stability checks
     priority: P1
     status: todo
     type: reliability
     dependencies: [AB-004]
     scope:
-      - Structured logging baseline
-      - Health check endpoint or heartbeat logs
-      - 24h runbook checklist for MVP validation
+      - Structured logging baseline for lifecycle and core pipeline events
+      - Heartbeat and local runtime health signals (throughput, backlog, degraded state)
+      - Local smoke runbook checklist for MVP stability validation
     acceptance_criteria:
       - Key lifecycle events are queryable in logs
       - Runtime health signal is available
@@ -152,6 +229,25 @@ items:
     dod:
       - Log fields documented
       - Smoke test script for basic runtime checks
+
+  - id: AB-014
+    title: Add cloud observability baseline (near-live stage)
+    priority: P1
+    status: todo
+    type: reliability
+    dependencies: [AB-004, AB-005]
+    scope:
+      - Export scrapeable runtime/strategy/execution/PnL metrics from bot runtime
+      - Define external dashboards and alerts with existing tooling (Prometheus/Grafana)
+      - Add cloud operation runbook for no-console monitoring and incident handling
+    acceptance_criteria:
+      - Core metrics can be consumed without relying on debug log streaming
+      - Alerts cover stale market data, reconnect storm, and PnL drawdown thresholds
+      - Cloud runbook defines triage flow and fallback actions
+    dod:
+      - Metrics list and labels documented
+      - Alert rules documented
+      - Cloud smoke checklist documented
 
   - id: AB-006
     title: Integrate Fractal Autonomy governance baseline

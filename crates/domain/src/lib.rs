@@ -222,10 +222,57 @@ pub enum IngestionError {
     ShutdownTimeout(u64),
 }
 
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum DataIntegrityKind {
+    Schema,
+    Invariant,
+}
+
 #[derive(Debug, Error)]
 pub enum NormalizeError {
-    #[error("invalid data: {0}")]
-    InvalidData(String),
+    #[error("invalid data [{kind:?}/{code}]: {detail}")]
+    InvalidData {
+        kind: DataIntegrityKind,
+        code: &'static str,
+        detail: String,
+    },
+}
+
+impl NormalizeError {
+    pub fn schema(code: &'static str, detail: impl Into<String>) -> Self {
+        Self::InvalidData {
+            kind: DataIntegrityKind::Schema,
+            code,
+            detail: detail.into(),
+        }
+    }
+
+    pub fn invariant(code: &'static str, detail: impl Into<String>) -> Self {
+        Self::InvalidData {
+            kind: DataIntegrityKind::Invariant,
+            code,
+            detail: detail.into(),
+        }
+    }
+
+    pub fn kind(&self) -> DataIntegrityKind {
+        match self {
+            Self::InvalidData { kind, .. } => *kind,
+        }
+    }
+
+    pub fn code(&self) -> &'static str {
+        match self {
+            Self::InvalidData { code, .. } => code,
+        }
+    }
+
+    pub fn detail(&self) -> &str {
+        match self {
+            Self::InvalidData { detail, .. } => detail.as_str(),
+        }
+    }
 }
 
 #[derive(Debug, Error)]

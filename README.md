@@ -54,6 +54,21 @@ RUST_LOG=info cargo run -p app -- \
   --market-slug will-trump-deport-less-than-250000 \
   --max-events 10 \
   --output data/events_polymarket_slug.jsonl
+
+# 9) 校验 app 解析结果与官方 WS 是否同步（hash + 字段级）
+scripts/verify-ws-sync.sh \
+  --token-id <token_id> \
+  --duration-sec 20
+
+# 10) 校验官方 WS 与 REST 的 top-of-book 是否在时间窗内一致
+scripts/verify-top-of-book.sh \
+  --token-id <token_id> \
+  --duration-sec 20
+
+# 11) 一键执行数据正确性闸门（推荐）
+scripts/verify-data-gate.sh \
+  --token-id <token_id> \
+  --duration-sec 20
 ```
 
 ## Quick Notes
@@ -62,3 +77,4 @@ RUST_LOG=info cargo run -p app -- \
 - Event output: `data/events.jsonl`
 - Real endpoint adapter: Polymarket public WS + REST fallback
 - Slug helper: `--market-slug` 可自动解析 market 的全部 outcome token ids
+- Data gate: `verify-data-gate.sh` 可一键执行 AB-013 核心校验

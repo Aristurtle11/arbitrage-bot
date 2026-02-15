@@ -10,6 +10,8 @@
 - 当前已补充真实 endpoint adapter 基线：公开 Polymarket WS + REST /book fallback（`AB-010`）。
 - 当前已补充市场状态聚合基线：`MarketStateStore` 对快照+增量事件做状态补全并喂给策略（`AB-011`）。
 - 当前已补充按 `market slug` 自动订阅能力：运行时可解析全部 outcome token ids（`AB-012`）。
+- 当前 process stage 已重排为质量优先：先过数据正确性闸门（`AB-013`），再推进策略与 paper 执行（`AB-003/AB-004`），云端观测基线（`AB-014`）后置到 near-live 阶段。
+- 当前已落地数据正确性闸门基线（`AB-013`）：normalizer 语义校验 + `data_integrity_error` 分类日志 + replay 确定性测试 + 一键校验脚本。
 
 | 成员 | 地位 | 功能 |
 | --- | --- | --- |

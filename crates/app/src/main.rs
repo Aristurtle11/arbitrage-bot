@@ -11,8 +11,8 @@ use adapters_market::{
 use adapters_storage::JsonlEventStore;
 use anyhow::{anyhow, Result};
 use domain::{
-    EventNormalizer, EventStore, ExecutionContext, ExecutionEngine, NormalizeContext, ReplayQuery,
-    StoredEvent, Strategy, StrategyContext,
+    DataIntegrityKind, EventNormalizer, EventStore, ExecutionContext, ExecutionEngine,
+    NormalizeContext, ReplayQuery, StoredEvent, Strategy, StrategyContext,
 };
 use engine_execution::PaperExecutionEngine;
 use engine_strategy::{MarketStateStore, PlaceholderStrategy};
@@ -20,7 +20,7 @@ use reqwest::Client;
 use rust_decimal::Decimal;
 use serde::Deserialize;
 use std::collections::HashSet;
-use tracing::{debug, info};
+use tracing::{debug, info, warn};
 use tracing_appender::non_blocking::WorkerGuard;
 use tracing_subscriber::EnvFilter;
 use uuid::Uuid;
@@ -100,6 +100,9 @@ struct RunStats {
     market_events: usize,
     opportunities: usize,
     execution_events: usize,
+    data_integrity_errors: usize,
+    data_integrity_schema_errors: usize,
+    data_integrity_invariant_errors: usize,
 }
 
 enum IngestionRuntime {
@@ -466,7 +469,24 @@ async fn main() -> Result<()> {
             "raw message received"
         );
 
-        let market_events = normalizer.normalize(raw, &normalize_ctx)?;
+        let market_events = match normalizer.normalize(raw, &normalize_ctx) {
+            Ok(events) => events,
+            Err(err) => {
+                stats.data_integrity_errors += 1;
+                match err.kind() {
+                    DataIntegrityKind::Schema => stats.data_integrity_schema_errors += 1,
+                    DataIntegrityKind::Invariant => stats.data_integrity_invariant_errors += 1,
+                }
+                warn!(
+                    event_name = "data_integrity_error",
+                    error_kind = ?err.kind(),
+                    error_code = %err.code(),
+                    error_detail = %err.detail(),
+                    "data_integrity_error"
+                );
+                continue;
+            }
+        };
         for market_event in market_events {
             stats.market_events += 1;
             store
@@ -540,16 +560,20 @@ async fn main() -> Result<()> {
         market_events = stats.market_events,
         opportunities = stats.opportunities,
         execution_events = stats.execution_events,
+        data_integrity_errors = stats.data_integrity_errors,
+        data_integrity_schema_errors = stats.data_integrity_schema_errors,
+        data_integrity_invariant_errors = stats.data_integrity_invariant_errors,
         persisted_events = replay.len(),
         "process_terminating"
     );
 
     println!(
-        "Run finished. run_id={run_id} raw={} market={} opp={} exec={} persisted={} output={}",
+        "Run finished. run_id={run_id} raw={} market={} opp={} exec={} data_integrity={} persisted={} output={}",
         stats.raw_messages,
         stats.market_events,
         stats.opportunities,
         stats.execution_events,
+        stats.data_integrity_errors,
         replay.len(),
         cfg.output_path
     );

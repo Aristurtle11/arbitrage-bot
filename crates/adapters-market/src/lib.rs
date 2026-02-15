@@ -784,27 +784,214 @@ where
 #[derive(Default)]
 pub struct SimpleEventNormalizer;
 
+fn validate_price_field(field: &'static str, price: Decimal) -> Result<(), NormalizeError> {
+    if price.is_sign_negative() {
+        return Err(NormalizeError::schema(
+            "negative_price",
+            format!("{field} must be >= 0, got {price}"),
+        ));
+    }
+    if price > Decimal::ONE {
+        return Err(NormalizeError::invariant(
+            "price_out_of_range",
+            format!("{field} must be <= 1 for CLOB probability market, got {price}"),
+        ));
+    }
+    Ok(())
+}
+
+fn validate_size_field(field: &'static str, size: Decimal) -> Result<(), NormalizeError> {
+    if size.is_sign_negative() {
+        return Err(NormalizeError::schema(
+            "negative_size",
+            format!("{field} must be >= 0, got {size}"),
+        ));
+    }
+    Ok(())
+}
+
+fn validate_book_levels(
+    side: &'static str,
+    levels: &[OrderBookLevel],
+    descending: bool,
+) -> Result<(), NormalizeError> {
+    for (idx, level) in levels.iter().enumerate() {
+        validate_price_field("book_level.price", level.price).map_err(|err| match err {
+            NormalizeError::InvalidData { kind, code, detail } => NormalizeError::InvalidData {
+                kind,
+                code,
+                detail: format!("{side}[{idx}] {detail}"),
+            },
+        })?;
+        validate_size_field("book_level.size", level.size).map_err(|err| match err {
+            NormalizeError::InvalidData { kind, code, detail } => NormalizeError::InvalidData {
+                kind,
+                code,
+                detail: format!("{side}[{idx}] {detail}"),
+            },
+        })?;
+    }
+
+    for window in levels.windows(2) {
+        if descending && window[0].price < window[1].price {
+            return Err(NormalizeError::invariant(
+                "book_not_sorted",
+                format!("{side} must be sorted by descending price"),
+            ));
+        }
+        if !descending && window[0].price > window[1].price {
+            return Err(NormalizeError::invariant(
+                "book_not_sorted",
+                format!("{side} must be sorted by ascending price"),
+            ));
+        }
+    }
+
+    Ok(())
+}
+
+fn validate_raw_market_message(raw: &OrderedRawMessage) -> Result<(), NormalizeError> {
+    if raw.event_id.trim().is_empty() {
+        return Err(NormalizeError::schema(
+            "missing_event_id",
+            "event_id must not be empty",
+        ));
+    }
+    if raw.run_id.trim().is_empty() {
+        return Err(NormalizeError::schema(
+            "missing_run_id",
+            "run_id must not be empty",
+        ));
+    }
+    if raw.market_id.trim().is_empty() {
+        return Err(NormalizeError::schema(
+            "missing_market_id",
+            "market_id must not be empty",
+        ));
+    }
+    if raw.ts_event_ms <= 0 {
+        return Err(NormalizeError::schema(
+            "invalid_ts_event_ms",
+            format!("ts_event_ms must be positive, got {}", raw.ts_event_ms),
+        ));
+    }
+    if raw.ts_ingest_ms <= 0 {
+        return Err(NormalizeError::schema(
+            "invalid_ts_ingest_ms",
+            format!("ts_ingest_ms must be positive, got {}", raw.ts_ingest_ms),
+        ));
+    }
+
+    if raw.best_bid.is_none()
+        && raw.best_ask.is_none()
+        && raw.last_trade.is_none()
+        && raw.bid_size.is_none()
+        && raw.ask_size.is_none()
+        && raw.book_bids.is_empty()
+        && raw.book_asks.is_empty()
+    {
+        return Err(NormalizeError::schema(
+            "empty_market_payload",
+            "all price/size/book fields are empty",
+        ));
+    }
+
+    if let Some(price) = raw.best_bid {
+        validate_price_field("best_bid", price)?;
+    }
+    if let Some(price) = raw.best_ask {
+        validate_price_field("best_ask", price)?;
+    }
+    if let Some(price) = raw.last_trade {
+        validate_price_field("last_trade", price)?;
+    }
+    if let Some(size) = raw.bid_size {
+        validate_size_field("bid_size", size)?;
+    }
+    if let Some(size) = raw.ask_size {
+        validate_size_field("ask_size", size)?;
+    }
+
+    validate_book_levels("book_bids", &raw.book_bids, true)?;
+    validate_book_levels("book_asks", &raw.book_asks, false)?;
+
+    if let (Some(best_bid), Some(best_ask)) = (raw.best_bid, raw.best_ask) {
+        if best_bid > best_ask {
+            return Err(NormalizeError::invariant(
+                "crossed_top_of_book",
+                format!("best_bid {best_bid} must be <= best_ask {best_ask}"),
+            ));
+        }
+    }
+
+    if let (Some(top_bid), Some(top_ask)) = (raw.book_bids.first(), raw.book_asks.first()) {
+        if top_bid.price > top_ask.price {
+            return Err(NormalizeError::invariant(
+                "crossed_orderbook",
+                format!(
+                    "top bid {} must be <= top ask {}",
+                    top_bid.price, top_ask.price
+                ),
+            ));
+        }
+    }
+
+    if let (Some(best_bid), Some(top_bid)) = (raw.best_bid, raw.book_bids.first()) {
+        if best_bid != top_bid.price {
+            return Err(NormalizeError::invariant(
+                "best_bid_mismatch",
+                format!(
+                    "best_bid {} does not match top bid level {}",
+                    best_bid, top_bid.price
+                ),
+            ));
+        }
+    }
+    if let (Some(best_ask), Some(top_ask)) = (raw.best_ask, raw.book_asks.first()) {
+        if best_ask != top_ask.price {
+            return Err(NormalizeError::invariant(
+                "best_ask_mismatch",
+                format!(
+                    "best_ask {} does not match top ask level {}",
+                    best_ask, top_ask.price
+                ),
+            ));
+        }
+    }
+
+    if let (Some(bid_size), Some(top_bid)) = (raw.bid_size, raw.book_bids.first()) {
+        if bid_size != top_bid.size {
+            return Err(NormalizeError::invariant(
+                "bid_size_mismatch",
+                format!(
+                    "bid_size {} does not match top bid size {}",
+                    bid_size, top_bid.size
+                ),
+            ));
+        }
+    }
+    if let (Some(ask_size), Some(top_ask)) = (raw.ask_size, raw.book_asks.first()) {
+        if ask_size != top_ask.size {
+            return Err(NormalizeError::invariant(
+                "ask_size_mismatch",
+                format!(
+                    "ask_size {} does not match top ask size {}",
+                    ask_size, top_ask.size
+                ),
+            ));
+        }
+    }
+
+    Ok(())
+}
+
 impl EventNormalizer for SimpleEventNormalizer {
     fn normalize(
         &self,
         raw: OrderedRawMessage,
         _ctx: &NormalizeContext,
     ) -> Result<Vec<MarketEvent>, NormalizeError> {
-        if let Some(bid) = raw.best_bid {
-            if bid.is_sign_negative() {
-                return Err(NormalizeError::InvalidData(
-                    "negative bid is not allowed".to_string(),
-                ));
-            }
-        }
-
-        if let Some(ask) = raw.best_ask {
-            if ask.is_sign_negative() {
-                return Err(NormalizeError::InvalidData(
-                    "negative ask is not allowed".to_string(),
-                ));
-            }
-        }
+        validate_raw_market_message(&raw)?;
 
         let event = MarketEvent {
             event_id: raw.event_id,
@@ -996,5 +1183,121 @@ mod tests {
         assert_eq!(parsed[0].bid_size, Some(Decimal::new(1250, 2)));
         assert!(parsed[0].book_bids.is_empty());
         assert!(parsed[0].book_asks.is_empty());
+    }
+
+    #[test]
+    fn normalizer_rejects_crossed_top_of_book() {
+        let normalizer = SimpleEventNormalizer;
+        let raw = RawMarketMessage {
+            event_id: "ev-1".to_string(),
+            run_id: "run-1".to_string(),
+            source: DataSource::Ws,
+            market_id: "asset-1".to_string(),
+            outcome_id: None,
+            best_bid: Some(Decimal::new(61, 2)),
+            best_ask: Some(Decimal::new(60, 2)),
+            last_trade: Some(Decimal::new(605, 3)),
+            bid_size: Some(Decimal::new(10, 0)),
+            ask_size: Some(Decimal::new(12, 0)),
+            book_bids: vec![OrderBookLevel {
+                price: Decimal::new(61, 2),
+                size: Decimal::new(10, 0),
+            }],
+            book_asks: vec![OrderBookLevel {
+                price: Decimal::new(60, 2),
+                size: Decimal::new(12, 0),
+            }],
+            source_seq: Some(1),
+            recovery_applied: false,
+            ts_event_ms: 1_775_000_000_000,
+            ts_ingest_ms: 1_775_000_000_010,
+        };
+
+        let err = normalizer
+            .normalize(
+                raw,
+                &NormalizeContext {
+                    run_id: "run-1".to_string(),
+                },
+            )
+            .expect_err("crossed top of book must be rejected");
+
+        assert_eq!(err.kind(), domain::DataIntegrityKind::Invariant);
+        assert_eq!(err.code(), "crossed_top_of_book");
+    }
+
+    #[test]
+    fn normalizer_replay_is_deterministic() {
+        let normalizer = SimpleEventNormalizer;
+        let input = vec![
+            RawMarketMessage {
+                event_id: "ev-1".to_string(),
+                run_id: "run-1".to_string(),
+                source: DataSource::Ws,
+                market_id: "asset-1".to_string(),
+                outcome_id: None,
+                best_bid: Some(Decimal::new(50, 2)),
+                best_ask: Some(Decimal::new(52, 2)),
+                last_trade: Some(Decimal::new(51, 2)),
+                bid_size: Some(Decimal::new(10, 0)),
+                ask_size: Some(Decimal::new(8, 0)),
+                book_bids: vec![OrderBookLevel {
+                    price: Decimal::new(50, 2),
+                    size: Decimal::new(10, 0),
+                }],
+                book_asks: vec![OrderBookLevel {
+                    price: Decimal::new(52, 2),
+                    size: Decimal::new(8, 0),
+                }],
+                source_seq: Some(1),
+                recovery_applied: false,
+                ts_event_ms: 1_775_000_000_000,
+                ts_ingest_ms: 1_775_000_000_010,
+            },
+            RawMarketMessage {
+                event_id: "ev-2".to_string(),
+                run_id: "run-1".to_string(),
+                source: DataSource::Ws,
+                market_id: "asset-1".to_string(),
+                outcome_id: None,
+                best_bid: Some(Decimal::new(49, 2)),
+                best_ask: Some(Decimal::new(51, 2)),
+                last_trade: Some(Decimal::new(50, 2)),
+                bid_size: Some(Decimal::new(5, 0)),
+                ask_size: Some(Decimal::new(6, 0)),
+                book_bids: vec![OrderBookLevel {
+                    price: Decimal::new(49, 2),
+                    size: Decimal::new(5, 0),
+                }],
+                book_asks: vec![OrderBookLevel {
+                    price: Decimal::new(51, 2),
+                    size: Decimal::new(6, 0),
+                }],
+                source_seq: Some(2),
+                recovery_applied: false,
+                ts_event_ms: 1_775_000_000_020,
+                ts_ingest_ms: 1_775_000_000_030,
+            },
+        ];
+
+        let replay = |raws: &[RawMarketMessage]| -> String {
+            let mut out = Vec::new();
+            for raw in raws {
+                let mut normalized = normalizer
+                    .normalize(
+                        raw.clone(),
+                        &NormalizeContext {
+                            run_id: "run-1".to_string(),
+                        },
+                    )
+                    .expect("normalization must pass");
+                out.append(&mut normalized);
+            }
+            serde_json::to_string(&out).expect("serialization must pass")
+        };
+
+        let first = replay(&input);
+        let second = replay(&input);
+        assert_eq!(first, second);
     }
 }
