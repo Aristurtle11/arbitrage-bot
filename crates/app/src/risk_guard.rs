@@ -6,7 +6,7 @@
 
 use domain::{ExecutionEvent, ExecutionStatus, OpportunityEvent};
 use rust_decimal::Decimal;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 #[derive(Debug, Clone)]
 pub struct RiskGuardConfig {
@@ -26,6 +26,12 @@ pub enum RiskDecision {
         reason: String,
         order_size: Decimal,
     },
+}
+
+#[derive(Debug, Clone)]
+pub struct BundleRiskLeg {
+    pub market_id: String,
+    pub order_size: Decimal,
 }
 
 #[derive(Debug, Default)]
@@ -112,13 +118,116 @@ impl RiskGuard {
         RiskDecision::Allow { order_size }
     }
 
+    pub fn evaluate_bundle(
+        &mut self,
+        cfg: &RiskGuardConfig,
+        _opp: &OpportunityEvent,
+        legs: &[BundleRiskLeg],
+        now_ms: i64,
+    ) -> RiskDecision {
+        if cfg.circuit_breaker_rejections > 0
+            && self.consecutive_rejections >= cfg.circuit_breaker_rejections
+        {
+            return RiskDecision::Reject {
+                code: "RISK_CIRCUIT_OPEN",
+                reason: format!(
+                    "consecutive_rejections={} reached threshold={}",
+                    self.consecutive_rejections, cfg.circuit_breaker_rejections
+                ),
+                order_size: Decimal::ZERO,
+            };
+        }
+
+        if legs.is_empty() {
+            return RiskDecision::Reject {
+                code: "RISK_INVALID_ORDER_SIZE",
+                reason: "bundle legs must not be empty".to_string(),
+                order_size: Decimal::ZERO,
+            };
+        }
+
+        let mut bundle_total_order_size = Decimal::ZERO;
+        let mut touched_markets = HashSet::new();
+        for leg in legs {
+            if leg.market_id.trim().is_empty() {
+                return RiskDecision::Reject {
+                    code: "RISK_INVALID_ORDER_SIZE",
+                    reason: "bundle leg market_id must not be empty".to_string(),
+                    order_size: bundle_total_order_size,
+                };
+            }
+            if leg.order_size <= Decimal::ZERO {
+                return RiskDecision::Reject {
+                    code: "RISK_INVALID_ORDER_SIZE",
+                    reason: format!(
+                        "bundle leg order_size must be positive for market={}",
+                        leg.market_id
+                    ),
+                    order_size: bundle_total_order_size,
+                };
+            }
+            if leg.order_size > cfg.max_order_size {
+                return RiskDecision::Reject {
+                    code: "RISK_MAX_ORDER_SIZE",
+                    reason: format!(
+                        "bundle leg order_size={} exceeds max_order_size={} for market={}",
+                        leg.order_size, cfg.max_order_size, leg.market_id
+                    ),
+                    order_size: bundle_total_order_size + leg.order_size,
+                };
+            }
+            bundle_total_order_size += leg.order_size;
+            touched_markets.insert(leg.market_id.clone());
+        }
+
+        let projected_exposure = self.total_exposure + bundle_total_order_size;
+        if projected_exposure > cfg.max_total_exposure {
+            return RiskDecision::Reject {
+                code: "RISK_MAX_TOTAL_EXPOSURE",
+                reason: format!(
+                    "projected_exposure={} exceeds max_total_exposure={} (bundle_total_order_size={})",
+                    projected_exposure, cfg.max_total_exposure, bundle_total_order_size
+                ),
+                order_size: bundle_total_order_size,
+            };
+        }
+
+        if cfg.cooldown_ms > 0 {
+            for market_id in &touched_markets {
+                if let Some(last_submit_ms) = self.last_submit_by_market.get(market_id) {
+                    if now_ms - *last_submit_ms < cfg.cooldown_ms as i64 {
+                        return RiskDecision::Reject {
+                            code: "RISK_COOLDOWN_ACTIVE",
+                            reason: format!(
+                                "market={} cooldown active for bundle, wait_ms={}",
+                                market_id,
+                                cfg.cooldown_ms as i64 - (now_ms - *last_submit_ms)
+                            ),
+                            order_size: bundle_total_order_size,
+                        };
+                    }
+                }
+            }
+        }
+
+        for market_id in touched_markets {
+            self.last_submit_by_market.insert(market_id, now_ms);
+        }
+        RiskDecision::Allow {
+            order_size: bundle_total_order_size,
+        }
+    }
+
     pub fn on_execution_outcome(&mut self, events: &[ExecutionEvent]) {
-        let mut max_filled = Decimal::ZERO;
+        let mut filled_by_order: HashMap<&str, Decimal> = HashMap::new();
         let mut terminal_rejected = false;
 
         for event in events {
-            if event.filled_size > max_filled {
-                max_filled = event.filled_size;
+            let current = filled_by_order
+                .entry(event.order_id.as_str())
+                .or_insert(Decimal::ZERO);
+            if event.filled_size > *current {
+                *current = event.filled_size;
             }
 
             if matches!(
@@ -128,9 +237,10 @@ impl RiskGuard {
                 terminal_rejected = true;
             }
         }
+        let total_filled: Decimal = filled_by_order.values().copied().sum();
 
-        if max_filled > Decimal::ZERO {
-            self.total_exposure += max_filled;
+        if total_filled > Decimal::ZERO {
+            self.total_exposure += total_filled;
             self.consecutive_rejections = 0;
             return;
         }
@@ -288,5 +398,87 @@ mod tests {
             RiskDecision::Reject { code, .. } => assert_eq!(code, "RISK_CIRCUIT_OPEN"),
             RiskDecision::Allow { .. } => panic!("must reject when circuit is open"),
         }
+    }
+
+    #[test]
+    fn bundle_risk_checks_leg_and_total_limits() {
+        let mut guard = RiskGuard::new();
+        let decision = guard.evaluate_bundle(
+            &cfg(),
+            &sample_opp("m1"),
+            &[
+                BundleRiskLeg {
+                    market_id: "m1".to_string(),
+                    order_size: Decimal::new(6, 0),
+                },
+                BundleRiskLeg {
+                    market_id: "m2".to_string(),
+                    order_size: Decimal::new(6, 0),
+                },
+            ],
+            10_000,
+        );
+        match decision {
+            RiskDecision::Allow { order_size } => assert_eq!(order_size, Decimal::new(12, 0)),
+            RiskDecision::Reject { code, .. } => panic!("must allow bundle, got {code}"),
+        }
+
+        let overflow = guard.evaluate_bundle(
+            &cfg(),
+            &sample_opp("m1"),
+            &[BundleRiskLeg {
+                market_id: "m3".to_string(),
+                order_size: Decimal::new(11, 0),
+            }],
+            11_000,
+        );
+        match overflow {
+            RiskDecision::Reject { code, .. } => assert_eq!(code, "RISK_MAX_ORDER_SIZE"),
+            RiskDecision::Allow { .. } => panic!("must reject oversized bundle leg"),
+        }
+    }
+
+    #[test]
+    fn exposure_tracks_sum_of_distinct_orders() {
+        let mut guard = RiskGuard::new();
+        guard.on_execution_outcome(&[
+            ExecutionEvent {
+                execution_event_id: "e1".to_string(),
+                order_id: "o1".to_string(),
+                order_size: Decimal::new(5, 0),
+                status: ExecutionStatus::PartialFill,
+                filled_size: Decimal::new(2, 0),
+                avg_fill_price: None,
+                fee: Decimal::ZERO,
+                pnl_estimate: Decimal::ZERO,
+                error_code: None,
+                ts_execution_ms: 1,
+            },
+            ExecutionEvent {
+                execution_event_id: "e2".to_string(),
+                order_id: "o1".to_string(),
+                order_size: Decimal::new(5, 0),
+                status: ExecutionStatus::Filled,
+                filled_size: Decimal::new(5, 0),
+                avg_fill_price: None,
+                fee: Decimal::ZERO,
+                pnl_estimate: Decimal::ZERO,
+                error_code: None,
+                ts_execution_ms: 2,
+            },
+            ExecutionEvent {
+                execution_event_id: "e3".to_string(),
+                order_id: "o2".to_string(),
+                order_size: Decimal::new(7, 0),
+                status: ExecutionStatus::Filled,
+                filled_size: Decimal::new(7, 0),
+                avg_fill_price: None,
+                fee: Decimal::ZERO,
+                pnl_estimate: Decimal::ZERO,
+                error_code: None,
+                ts_execution_ms: 3,
+            },
+        ]);
+        assert_eq!(guard.total_exposure(), Decimal::new(12, 0));
     }
 }

@@ -18,6 +18,7 @@
 - 当前已落地机会检测框架基线（`AB-003`）：`StrategyEngine` 支持按策略 ID 插拔并聚合输出 `OpportunityEvent`，内置 `placeholder_v1`。
 - 当前已落地策略 v1（`AB-015`）：`book_edge_v1` 基于盘口 bid/ask/size 生成可执行机会字段（entry/target/edge_after_fee/suggested_size/ttl），并兼容 `placeholder_v1` 别名。
 - 当前已落地套利策略基线（`AB-020`）：`complement_arb_v1` 基于成对市场的 implied cost（YES ask + NO ask + fee）识别互补套利机会并输出可回放机会字段。
+- 当前已落地多腿执行基线（`AB-021`）：paper execution 支持解析 `signal.bundle_legs` 并输出 leg + bundle 确定性执行时间线，风控同步支持 leg/bundle 双层校验。
 - 当前已落地最小风控基线（`AB-016`）：`RiskGuard` 在执行前执行单笔上限/总敞口/冷却窗口/拒单熔断检查，拒绝时输出 `RISK_*` 机器码并持久化回放。
 - 当前已落地 book-driven paper execution（`AB-017`）：执行结果由 `OpportunityEvent.inputs` 的盘口输入驱动，支持 partial fill + timeout/cancel，并保持确定性执行事件时间线。
 - 当前已落地外置交易行为观测（`AB-018`）：`report-trade-activity.sh` 输出文本 + JSON 统计报告，`verify-trade-activity-report.sh` 提供样例文件一键校验。
@@ -25,6 +26,7 @@
 - 当前已落地 MVP 可观测性基线（`AB-005`）：新增 `process_heartbeat` 与 `degraded_mode` 生命周期日志，并提供一键 smoke runbook。
 - 当前已收敛运行边界：`app` 默认低噪音日志，交易行为观测优先基于事件存储外置统计，`scripts/check-app-boundary.sh` 作为自动边界守卫。
 - 当前 PS-4 执行进度：`AB-015/AB-016/AB-017/AB-018` 已完成。
+- 当前 PS-5 执行进度：`AB-020/AB-021` 已完成，正在进入真实行情 paper 盈亏验证阶段。
 
 | 成员 | 地位 | 功能 |
 | --- | --- | --- |

@@ -363,7 +363,7 @@ items:
   - id: AB-021
     title: Upgrade paper execution for multi-leg arbitrage bundles
     priority: P0
-    status: todo
+    status: done
     type: feature
     dependencies: [AB-020, AB-017]
     scope:

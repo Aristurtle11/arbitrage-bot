@@ -103,6 +103,10 @@
 | `error_code` | string? | 失败码（例如 `EXECUTION_*` 或 `RISK_*`） |
 | `ts_execution_ms` | `TsMs` | 执行时间 |
 
+多腿 bundle 约定（MVP 扩展）：
+- `order_id` SHOULD 使用可回放前缀约定：`order-<opportunity_id>:leg-<n>:<market_id>` 与 `order-<bundle_id>:bundle`。
+- bundle 终态事件与 leg 终态事件均归类为 `ExecutionEvent` 并进入统一回放流。
+
 ### 4.5 StoredEvent
 | Field | Type | Description |
 | --- | --- | --- |
@@ -156,6 +160,7 @@ created -> accepted -> partial_fill -> filled
 created -> accepted -> cancelled
 created -> rejected
 accepted -> expired
+bundle_created -> leg_* -> bundle_(filled|cancelled|expired|rejected)
 ```
 
 ## 7. Post-MVP Extension Rules

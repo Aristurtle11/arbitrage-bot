@@ -4,7 +4,7 @@
 - 本文件是项目根目录的结构索引，用于声明当前成员及其职责位置。
 - 任何根目录成员变更都需要在同一提交中同步更新本文件。
 - 项目业务目标与边界以 `docs/PROJECT_CHARTER.md` 为唯一真理来源。
-- 当前根目录已支持 mock 与真实 Polymarket endpoint adapter 的运行命令，支持 `--market-slug` 自动解析 token ids、`--strategies` 策略插件启用，并包含 AB-013 数据闸门、AB-015 策略可执行字段、AB-016 执行前风险守卫、AB-017 book-driven paper execution、AB-018 外置交易行为观测报告、`--run-mode low-latency|debug-replay` 双模式运行基线、AB-019 严格字段门禁与数据完整性阈值告警、AB-020 互补套利策略基线（`complement_arb_v1`）、AB-005 运行 smoke 校验，以及“App 主链路最小化 + 外置业务观测脚本”实践说明（见 `README.md`）。
+- 当前根目录已支持 mock 与真实 Polymarket endpoint adapter 的运行命令，支持 `--market-slug` 自动解析 token ids、`--strategies` 策略插件启用，并包含 AB-013 数据闸门、AB-015 策略可执行字段、AB-016 执行前风险守卫、AB-017 book-driven paper execution、AB-018 外置交易行为观测报告、`--run-mode low-latency|debug-replay` 双模式运行基线、AB-019 严格字段门禁与数据完整性阈值告警、AB-020 互补套利策略基线（`complement_arb_v1`）、AB-021 多腿 bundle paper execution、AB-005 运行 smoke 校验，以及“App 主链路最小化 + 外置业务观测脚本”实践说明（见 `README.md`）。
 
 | 成员 | 地位 | 功能 |
 | --- | --- | --- |

@@ -37,6 +37,7 @@ MVP 关注稳定性和可回归，不以性能压测为主。
 - 数据完整性门禁：消息形态必填字段缺失应被拒绝（`missing_*`），未知形态应拒绝（`unknown_message_shape`）。
 - 数据完整性阈值：连续错误阈值与错误率阈值触发逻辑需要单元测试覆盖。
 - 套利策略校验：`complement_arb_v1` 需覆盖“成对 legs 就绪才发机会”“阈值抑制 no-op”“双腿配置缺失报错”。
+- 多腿执行校验：`engine-execution` 需覆盖“bundle 双腿成交时间线”与“任一 leg 拒绝导致 bundle 拒绝”路径；`RiskGuard` 需覆盖 bundle leg/bundle total 双层风控。
 - 幂等写入与重复消息处理路径。
 - 优雅停机路径：`shutdown -> drain -> flush` 不丢关键事件。
 - MVP 运行 smoke：`scripts/verify-mvp-smoke.sh` 验证 lifecycle/heartbeat/执行事件存在性。

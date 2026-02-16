@@ -10,5 +10,5 @@
 | [domain/INDEX.md](domain/INDEX.md) | 领域层 | 核心模型、错误类型、trait 契约 |
 | [adapters-market/INDEX.md](adapters-market/INDEX.md) | 市场适配层 | 行情输入、去重合并、归一化 |
 | [engine-strategy/INDEX.md](engine-strategy/INDEX.md) | 策略层 | 机会检测逻辑 |
-| [engine-execution/INDEX.md](engine-execution/INDEX.md) | 执行层 | paper trading 模拟执行 |
+| [engine-execution/INDEX.md](engine-execution/INDEX.md) | 执行层 | paper trading 模拟执行（含多腿 bundle 路径） |
 | [adapters-storage/INDEX.md](adapters-storage/INDEX.md) | 存储适配层 | 事件持久化与回放查询 |

@@ -55,6 +55,9 @@
 | `RiskLimitError` | `RISK_CIRCUIT_OPEN` | S1 | 0 | 暂停新订单并记录 |
 | `ExecutionError` | `EXECUTION_INVALID_ORDER` | S1 | 0 | 拒绝订单并记录 |
 | `ExecutionError` | `EXECUTION_TIMEOUT` | S2 | 1 | 重试 1 次，失败后拒绝 |
+| `ExecutionError` | `EXECUTION_BUNDLE_LEG_REJECTED` | S1 | 0 | 标记 bundle 失败并记录 |
+| `ExecutionError` | `EXECUTION_BUNDLE_TIMEOUT` | S2 | 1 | 标记 bundle 超时并记录 |
+| `ExecutionError` | `EXECUTION_BUNDLE_UNFILLED_REMAINDER` | S1 | 0 | 标记 bundle 余量未成交并记录 |
 | `ExecutionError` | `EXECUTION_STORE_UNAVAILABLE` | S2 | 2 | 重试 2 次，失败后进入 degraded |
 | `StorageError` | `STORAGE_IO_ERROR` | S2 | 2 | 重试后升级为 S3 |
 | `InternalError` | `UNREACHABLE_STATE` | S3 | 0 | 立即受控退出 |

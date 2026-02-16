@@ -566,8 +566,10 @@ impl Strategy for ComplementArbStrategy {
         );
 
         let gross_edge_bps = edge_bps + self.fee_bps;
+        let opportunity_id = self.next_opportunity_id();
+        let bundle_id = format!("bundle-{opportunity_id}");
         let opportunity = OpportunityEvent {
-            opportunity_id: self.next_opportunity_id(),
+            opportunity_id: opportunity_id.clone(),
             run_id: event.run_id.clone(),
             strategy_id: self.strategy_id.clone(),
             market_id: primary.market_id.clone(),
@@ -623,13 +625,49 @@ impl Strategy for ComplementArbStrategy {
                     "edge_after_fee_bps": edge_bps,
                     "suggested_size": suggested_size,
                     "ttl_ms": self.default_ttl_ms,
+                    "bundle_legs": [
+                        {
+                            "market_id": leg_a.market_id,
+                            "side": "buy",
+                            "entry_price": leg_a.best_ask,
+                            "gross_edge_bps": gross_edge_bps,
+                            "edge_after_fee_bps": edge_bps,
+                            "suggested_size": suggested_size,
+                            "ttl_ms": self.default_ttl_ms,
+                            "market_snapshot": {
+                                "best_bid": leg_a.best_bid,
+                                "best_ask": leg_a.best_ask,
+                                "bid_size": leg_a.bid_size,
+                                "ask_size": leg_a.ask_size,
+                            }
+                        },
+                        {
+                            "market_id": leg_b.market_id,
+                            "side": "buy",
+                            "entry_price": leg_b.best_ask,
+                            "gross_edge_bps": gross_edge_bps,
+                            "edge_after_fee_bps": edge_bps,
+                            "suggested_size": suggested_size,
+                            "ttl_ms": self.default_ttl_ms,
+                            "market_snapshot": {
+                                "best_bid": leg_b.best_bid,
+                                "best_ask": leg_b.best_ask,
+                                "bid_size": leg_b.bid_size,
+                                "ask_size": leg_b.ask_size,
+                            }
+                        }
+                    ],
                 },
                 "strategy_params": {
                     "min_edge_bps": self.min_edge_bps,
                     "fee_bps": self.fee_bps,
                     "freshness_window_ms": self.freshness_window_ms,
                 },
-                "execution_note": "single-leg paper execution; multi-leg execution planned in later stage"
+                "bundle": {
+                    "bundle_id": bundle_id,
+                    "atomicity": "all_or_cancel",
+                },
+                "execution_note": "bundle-ready opportunity for multi-leg execution"
             }),
             ts_decision_ms: now_ms(),
         };

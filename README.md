@@ -139,7 +139,7 @@ scripts/check-app-boundary.sh
 - Real endpoint adapter: Polymarket public WS + REST fallback
 - Slug helper: `--market-slug` 可自动解析 market 的全部 outcome token ids
 - Strategy plugins: `--strategies` 可按 ID 启用策略（当前内置 `book_edge_v1`、`complement_arb_v1`，并兼容 `placeholder_v1` 作为别名）
-- Complement strategy note: `complement_arb_v1` 需要成对 market ids（通常 YES/NO 两个 token）；当前执行仍为单腿 paper 语义，多腿执行将在后续阶段补齐
+- Complement strategy note: `complement_arb_v1` 需要成对 market ids（通常 YES/NO 两个 token）；当前 paper 执行已支持 `signal.bundle_legs` 多腿 bundle 时间线输出
 - Runtime profile: `--run-mode low-latency|debug-replay`（默认 `low-latency`；调试/回放时用 `debug-replay`）
 - Data integrity alerts: 支持 `--data-integrity-alert-rate`、`--data-integrity-alert-min-samples`、`--data-integrity-alert-consecutive` 阈值配置；超阈值触发 `data_integrity_alert_threshold_exceeded`
 - Risk guard (AB-016): 执行前强制校验 `--risk-max-order-size`、`--risk-max-total-exposure`、`--risk-cooldown-ms`、`--risk-circuit-breaker-rejections`，拒绝时写入 `RISK_*` 错误码

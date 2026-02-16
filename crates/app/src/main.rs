@@ -19,9 +19,12 @@ use domain::{
 use engine_execution::PaperExecutionEngine;
 use engine_strategy::{MarketStateStore, StrategyEngine};
 use reqwest::Client;
-use risk_guard::{build_risk_rejection_event, RiskDecision, RiskGuard, RiskGuardConfig};
+use risk_guard::{
+    build_risk_rejection_event, BundleRiskLeg, RiskDecision, RiskGuard, RiskGuardConfig,
+};
 use rust_decimal::Decimal;
 use serde::Deserialize;
+use serde_json::Value;
 use std::collections::{HashSet, VecDeque};
 use tracing::{debug, error, info, warn};
 use tracing_appender::non_blocking::WorkerGuard;
@@ -427,6 +430,66 @@ fn parse_embedded_json_string_array(raw: &str, field_name: &str) -> Result<Vec<S
     }
 
     Ok(values)
+}
+
+fn parse_decimal_from_json(value: &Value) -> Option<Decimal> {
+    if let Some(raw) = value.as_str() {
+        return raw.parse::<Decimal>().ok();
+    }
+    if let Some(raw) = value.as_i64() {
+        return Some(Decimal::from(raw));
+    }
+    if let Some(raw) = value.as_u64() {
+        return Some(Decimal::from(raw));
+    }
+    value.as_f64().and_then(Decimal::from_f64_retain)
+}
+
+fn parse_bundle_risk_legs(
+    opp: &domain::OpportunityEvent,
+    configured_order_size: Decimal,
+) -> Result<Option<Vec<BundleRiskLeg>>> {
+    let Some(bundle_legs) = opp
+        .inputs
+        .get("signal")
+        .and_then(|signal| signal.get("bundle_legs"))
+    else {
+        return Ok(None);
+    };
+    let legs = bundle_legs
+        .as_array()
+        .ok_or_else(|| anyhow!("signal.bundle_legs must be array"))?;
+    if legs.is_empty() {
+        return Err(anyhow!("signal.bundle_legs must not be empty"));
+    }
+
+    let mut out = Vec::with_capacity(legs.len());
+    for leg in legs {
+        let market_id = leg
+            .get("market_id")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|value| !value.is_empty())
+            .ok_or_else(|| anyhow!("bundle leg market_id must not be empty"))?
+            .to_string();
+        let order_size = leg
+            .get("suggested_size")
+            .and_then(parse_decimal_from_json)
+            .filter(|value| *value > Decimal::ZERO)
+            .map(|value| configured_order_size.min(value))
+            .unwrap_or(configured_order_size);
+        if order_size <= Decimal::ZERO {
+            return Err(anyhow!(
+                "bundle leg order_size must be positive for market_id={market_id}"
+            ));
+        }
+        out.push(BundleRiskLeg {
+            market_id,
+            order_size,
+        });
+    }
+
+    Ok(Some(out))
 }
 
 fn resolve_market_from_records(
@@ -957,8 +1020,17 @@ async fn main() -> Result<()> {
                 }
 
                 let risk_check_ts = domain::now_ms();
-                let risk_decision =
-                    risk_guard.evaluate(&risk_cfg, &opp, cfg.order_size, risk_check_ts);
+                let risk_decision = match parse_bundle_risk_legs(&opp, cfg.order_size) {
+                    Ok(Some(bundle_legs)) => {
+                        risk_guard.evaluate_bundle(&risk_cfg, &opp, &bundle_legs, risk_check_ts)
+                    }
+                    Ok(None) => risk_guard.evaluate(&risk_cfg, &opp, cfg.order_size, risk_check_ts),
+                    Err(err) => RiskDecision::Reject {
+                        code: "RISK_INVALID_ORDER_SIZE",
+                        reason: format!("invalid bundle risk input: {err}"),
+                        order_size: cfg.order_size,
+                    },
+                };
                 let executions = match risk_decision {
                     RiskDecision::Allow { order_size } => {
                         debug!(

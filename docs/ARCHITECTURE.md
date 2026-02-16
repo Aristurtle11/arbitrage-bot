@@ -64,8 +64,8 @@ MVP 的重点是可追踪、可测试、可扩展，不是策略收益最大化�
 | Normalizer | 统一不同来源消息格式 | OrderedRawMessage | `MarketEvent` |
 | MarketState Store | 聚合快照与增量消息，维护最新盘口状态 | `MarketEvent` | Hydrated `MarketEvent` |
 | Strategy Engine | 运行策略接口并生成机会事件（`book_edge_v1` / `complement_arb_v1`） | Hydrated `MarketEvent` | `OpportunityEvent` |
-| Risk Guard | 执行前风险裁决（单笔上限、总敞口、冷却、熔断） | `OpportunityEvent` + runtime risk config | allow/reject decision + reason code |
-| Paper Execution Engine | 基于盘口输入的模拟订单状态机（含 partial/timeout/cancel） | `OpportunityEvent` | `ExecutionEvent` |
+| Risk Guard | 执行前风险裁决（单笔上限、总敞口、冷却、熔断；bundle 场景含 leg-level + bundle-level 校验） | `OpportunityEvent` + runtime risk config | allow/reject decision + reason code |
+| Paper Execution Engine | 基于盘口输入的模拟订单状态机（含 partial/timeout/cancel；支持 `signal.bundle_legs` 多腿 bundle） | `OpportunityEvent` | `ExecutionEvent` |
 | Event Store | 持久化事件与回放索引 | Domain events | Query / replay stream |
 | Observability Layer | 输出日志与最小指标 | Runtime signals | Logs / metrics |
 
@@ -76,7 +76,7 @@ MVP 的重点是可追踪、可测试、可扩展，不是策略收益最大化�
 - 运行模式分层：
   - `low-latency`（默认）：仅保留终态执行事件持久化，降低热路径 I/O。
   - `debug-replay`：保留 market/opportunity/execution 全链路事件，支持完整回放与定位。
-- 当前套利策略基线：`complement_arb_v1` 可在成对市场上识别 implied cost 互补机会；执行层当前仍为单腿 paper 模拟语义，多腿执行在后续阶段扩展。
+- 当前套利策略基线：`complement_arb_v1` 可在成对市场上识别 implied cost 互补机会；执行层已支持多腿 paper bundle 执行并输出 bundle 终态事件。
 
 ## 6. Failure Flow (MVP)
 - WS 断线: 进入 reconnect backoff；恢复后触发 REST 补全窗口。
