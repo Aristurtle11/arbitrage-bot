@@ -9,8 +9,11 @@
 | 成员 | 地位 | 功能 |
 | --- | --- | --- |
 | [Cargo.toml](Cargo.toml) | Rust workspace 根配置 | 管理成员 crate 与共享依赖版本 |
+| [Dockerfile](Dockerfile) | 容器构建配置 | 以多阶段构建方式打包 `app` release 二进制用于云端运行 |
+| [docker-compose.yml](docker-compose.yml) | 容器编排配置 | 定义 `paper + auto` 默认运行参数、重启策略与数据卷挂载 |
 | [README.md](README.md) | 项目入口 | 说明项目阶段、范围与快速使用方式 |
 | [.gitignore](.gitignore) | 仓库忽略规则 | 统一忽略构建产物、环境文件与本地临时文件 |
+| [.dockerignore](.dockerignore) | Docker 构建忽略规则 | 限制构建上下文体积，排除 `target`、`data` 与本地临时文件 |
 | [AGENTS.md](AGENTS.md) | L1 意识层规则 | Codex 对话启动时加载的项目级治理规则（含 session 启动文档引导、过程回查要求、以及“Rust App 主链路最小化 + 非核心能力外置”强约束） |
 | [.fractal-config](.fractal-config) | L4 配置 | 定义审计扫描范围、扩展名、排除目录、AI 审计开关 |
 | [fractal-autonomy-system.md](fractal-autonomy-system.md) | 方法论文档 | 分形自治系统完整方法与原理说明 |

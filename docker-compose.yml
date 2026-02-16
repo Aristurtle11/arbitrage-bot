@@ -1,0 +1,30 @@
+services:
+  arbitrage-bot:
+    build: .
+    image: arbitrage-bot:latest
+    restart: unless-stopped
+    environment:
+      RUST_LOG: warn
+    command:
+      - "--run-mode"
+      - "low-latency"
+      - "--source"
+      - "polymarket"
+      - "--market-select-mode"
+      - "auto"
+      - "--strategies"
+      - "complement_arb_v1"
+      - "--min-edge-bps"
+      - "1"
+      - "--scan-top-volume"
+      - "300"
+      - "--scan-candidate-pool-size"
+      - "20"
+      - "--scan-interval-ms"
+      - "15000"
+      - "--scan-switch-min-improvement-bps"
+      - "2"
+      - "--output"
+      - "/app/data/events.jsonl"
+    volumes:
+      - ./data:/app/data
