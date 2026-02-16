@@ -130,6 +130,37 @@ scripts/verify-trade-activity-report.sh
 
 # 18) 手动执行 App 边界守卫检查
 scripts/check-app-boundary.sh
+
+# 19) 扫描互补套利候选市场（按 edge_bps 排序）
+scripts/scan-complement-candidates.sh \
+  --top-volume 120 \
+  --max-results 20 \
+  --min-edge-bps -20 \
+  --output data/verify/complement_candidates.tsv
+
+# 20) 从候选列表选 slug 后，执行真实行情 paper 验证
+RUST_LOG=info cargo run -p app -- \
+  --run-mode debug-replay \
+  --source polymarket \
+  --market-slug <candidate_slug> \
+  --strategies complement_arb_v1 \
+  --min-edge-bps 1 \
+  --max-events 120 \
+  --output data/events_complement_live.jsonl
+
+# 21) 直接使用 App 内置自动候选池模式（无需手动 market id/slug）
+RUST_LOG=info cargo run -p app -- \
+  --run-mode debug-replay \
+  --source polymarket \
+  --market-select-mode auto \
+  --strategies complement_arb_v1 \
+  --min-edge-bps 1 \
+  --scan-top-volume 120 \
+  --scan-candidate-pool-size 20 \
+  --scan-interval-ms 15000 \
+  --scan-switch-min-improvement-bps 2 \
+  --max-events 120 \
+  --output data/events_complement_auto.jsonl
 ```
 
 ## Quick Notes
@@ -149,3 +180,5 @@ scripts/check-app-boundary.sh
 - Smoke check: `verify-mvp-smoke.sh` 可快速验证 AB-005 运行健康信号
 - Runtime logging policy: 默认低噪音（`warn`）；高频业务日志需在 `--run-mode debug-replay` 下显式 `--emit-business-logs`
 - Trade observability: 推荐从 `EventStore(JSONL)` 使用 `report-trade-activity.sh` 做外置统计，并用 `--json-output` 生成结构化报告
+- Candidate scan: `scan-complement-candidates.sh` 用于先选市场再回放验证；若候选 `edge_bps` 全为负，`complement_arb_v1` 在严格阈值下通常不会触发机会事件
+- Auto candidate pool: `--market-select-mode auto` 由 App 并发扫描并动态切换候选 pair；`candidate_pool_*` 日志可用于排查选市场行为

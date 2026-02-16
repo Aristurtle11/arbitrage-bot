@@ -56,11 +56,13 @@ process_stages:
     name: Arbitrage Implementation
     status: in_progress
     objective: 在真实公开行情上落地可执行套利机会检测并进入 paper 盈亏验证。
-    items: [AB-020, AB-021]
+    items: [AB-020, AB-021, AB-022, AB-023]
     stage_exit_criteria:
       - Complement arbitrage strategy emits stable opportunities on paired markets
       - Paper execution replay includes opportunity-to-execution trace for arbitrage strategy
       - Sampled paper runs produce non-negative pnl_estimate under controlled thresholds
+      - Candidate-market scan is available to avoid manual blind market selection
+      - App auto mode can bootstrap/switch candidate pairs with bounded concurrent scan workers
 
   - id: PS-6
     name: Cloud Ops Readiness
@@ -377,6 +379,44 @@ items:
     dod:
       - State-machine unit tests for bundle fill/partial/abort paths
       - Integration test for pair opportunity -> bundle execution -> persisted replay
+
+  - id: AB-022
+    title: Add complement market candidate scanner for real-feed validation
+    priority: P1
+    status: done
+    type: tooling
+    dependencies: [AB-020]
+    scope:
+      - Add script to scan active markets and compute paired implied cost from CLOB /book snapshots
+      - Rank candidates by edge_bps and expose slug/token ids for immediate replay commands
+      - Support basic filters (volume/top-N/edge threshold/output path) for repeatable selection
+    acceptance_criteria:
+      - Script outputs machine-readable rows containing `edge_bps`, `implied_cost`, `slug`, and token ids
+      - Users can run one command to produce candidate list before strict-threshold paper verification
+      - README documents the scan -> run workflow for complement strategy
+    dod:
+      - Script executable with usage/help and argument validation
+      - `scripts/INDEX.md` and `README.md` updated
+
+  - id: AB-023
+    title: Integrate candidate scanning and pool management into app runtime
+    priority: P0
+    status: done
+    type: feature
+    dependencies: [AB-020, AB-022]
+    scope:
+      - Add `--market-select-mode auto` for Polymarket source, bootstrap active pair from candidate pool
+      - Add bounded-concurrency candidate scanner loop inside app runtime (Tokio tasks + worker cap)
+      - Dynamically switch active subscription pair when candidate edge improvement crosses configured threshold
+      - Add retry/backoff for Gamma market fetch to tolerate transient decode/network failures
+    acceptance_criteria:
+      - App can run polymarket complement strategy without manual `--market-ids/--market-slug` in auto mode
+      - Startup emits candidate bootstrap metadata and runtime emits candidate pool update/switch events
+      - Scanner failures are retried and do not terminate trading main loop
+      - Candidate pool update/switch counters are present in terminating summary
+    dod:
+      - cargo test -p app
+      - README and docs indexes updated with auto mode usage
 
   - id: AB-014
     title: Add cloud observability baseline (near-live stage)

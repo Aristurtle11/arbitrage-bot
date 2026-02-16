@@ -1,6 +1,6 @@
 // @Input 依赖: [workspace 各层 crate, 运行参数, 环境变量 RUST_LOG]
-// @Output 提供: [可执行 MVP 端到端流程（含市场状态聚合）与结构化运行日志]
-// @Pos 【身份】 应用编排入口，负责生命周期、管道调度与汇总输出。
+// @Output 提供: [可执行 MVP 端到端流程（含市场状态聚合/候选池自动选市）与结构化运行日志]
+// @Pos 【身份】 应用编排入口，负责生命周期、管道调度、候选池自动选市与汇总输出。
 //      【权力】 连接 mock/real 行情源、策略、执行、存储四层并驱动运行。
 //      【约束】 当前仅运行公开行情与 paper 模式，不接入私有交易权限。
 
@@ -26,6 +26,10 @@ use rust_decimal::Decimal;
 use serde::Deserialize;
 use serde_json::Value;
 use std::collections::{HashSet, VecDeque};
+use std::time::Duration;
+use tokio::sync::mpsc;
+use tokio::task::JoinSet;
+use tokio::time::sleep;
 use tracing::{debug, error, info, warn};
 use tracing_appender::non_blocking::WorkerGuard;
 use tracing_subscriber::EnvFilter;
@@ -37,6 +41,16 @@ const DEGRADED_RECOVER_WINDOW_MS: i64 = 30_000;
 const DEFAULT_DATA_INTEGRITY_ALERT_RATE: f64 = 0.01;
 const DEFAULT_DATA_INTEGRITY_ALERT_MIN_SAMPLES: usize = 20;
 const DEFAULT_DATA_INTEGRITY_ALERT_CONSECUTIVE: usize = 3;
+const DEFAULT_SCAN_MARKET_LIMIT: usize = 500;
+const DEFAULT_SCAN_TOP_VOLUME: usize = 120;
+const DEFAULT_SCAN_MAX_WORKERS: usize = 16;
+const DEFAULT_SCAN_INTERVAL_MS: u64 = 15_000;
+const DEFAULT_SCAN_MIN_EDGE_BPS: i64 = -20;
+const DEFAULT_SCAN_CANDIDATE_POOL_SIZE: usize = 20;
+const DEFAULT_SCAN_SWITCH_MIN_IMPROVEMENT_BPS: i64 = 2;
+const DEFAULT_SCAN_REQUEST_TIMEOUT_MS: u64 = 3_000;
+const GAMMA_FETCH_MAX_ATTEMPTS: usize = 3;
+const GAMMA_FETCH_RETRY_BASE_DELAY_MS: u64 = 250;
 
 #[derive(Debug, Clone, Copy)]
 struct DataIntegrityAlertPolicy {
@@ -57,6 +71,22 @@ impl MarketSource {
             "mock" => Ok(Self::Mock),
             "polymarket" => Ok(Self::Polymarket),
             _ => Err(anyhow!("invalid --source value: {raw}")),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum MarketSelectMode {
+    Manual,
+    Auto,
+}
+
+impl MarketSelectMode {
+    fn parse(raw: &str) -> Result<Self> {
+        match raw {
+            "manual" => Ok(Self::Manual),
+            "auto" => Ok(Self::Auto),
+            _ => Err(anyhow!("invalid --market-select-mode value: {raw}")),
         }
     }
 }
@@ -99,6 +129,7 @@ impl RunMode {
 struct AppConfig {
     run_mode: RunMode,
     source: MarketSource,
+    market_select_mode: MarketSelectMode,
     market_ids: Vec<String>,
     strategies: Vec<String>,
     market_slug: Option<String>,
@@ -119,6 +150,14 @@ struct AppConfig {
     data_integrity_alert_rate: f64,
     data_integrity_alert_min_samples: usize,
     data_integrity_alert_consecutive: usize,
+    scan_market_limit: usize,
+    scan_top_volume: usize,
+    scan_max_workers: usize,
+    scan_interval_ms: u64,
+    scan_min_edge_bps: i64,
+    scan_candidate_pool_size: usize,
+    scan_switch_min_improvement_bps: i64,
+    scan_request_timeout_ms: u64,
     output_path: String,
 }
 
@@ -127,6 +166,7 @@ impl Default for AppConfig {
         Self {
             run_mode: RunMode::LowLatency,
             source: MarketSource::Mock,
+            market_select_mode: MarketSelectMode::Manual,
             market_ids: vec!["market-1".to_string()],
             strategies: vec!["book_edge_v1".to_string()],
             market_slug: None,
@@ -147,6 +187,14 @@ impl Default for AppConfig {
             data_integrity_alert_rate: DEFAULT_DATA_INTEGRITY_ALERT_RATE,
             data_integrity_alert_min_samples: DEFAULT_DATA_INTEGRITY_ALERT_MIN_SAMPLES,
             data_integrity_alert_consecutive: DEFAULT_DATA_INTEGRITY_ALERT_CONSECUTIVE,
+            scan_market_limit: DEFAULT_SCAN_MARKET_LIMIT,
+            scan_top_volume: DEFAULT_SCAN_TOP_VOLUME,
+            scan_max_workers: DEFAULT_SCAN_MAX_WORKERS,
+            scan_interval_ms: DEFAULT_SCAN_INTERVAL_MS,
+            scan_min_edge_bps: DEFAULT_SCAN_MIN_EDGE_BPS,
+            scan_candidate_pool_size: DEFAULT_SCAN_CANDIDATE_POOL_SIZE,
+            scan_switch_min_improvement_bps: DEFAULT_SCAN_SWITCH_MIN_IMPROVEMENT_BPS,
+            scan_request_timeout_ms: DEFAULT_SCAN_REQUEST_TIMEOUT_MS,
             output_path: "data/events.jsonl".to_string(),
         }
     }
@@ -154,13 +202,16 @@ impl Default for AppConfig {
 
 #[derive(Debug, Deserialize)]
 struct GammaMarketRecord {
-    slug: String,
     #[serde(default)]
-    question: Option<String>,
+    slug: Option<Value>,
     #[serde(default)]
-    outcomes: Option<String>,
+    question: Option<Value>,
+    #[serde(default)]
+    outcomes: Option<Value>,
     #[serde(rename = "clobTokenIds", default)]
-    clob_token_ids: Option<String>,
+    clob_token_ids: Option<Value>,
+    #[serde(rename = "volume24hr", default)]
+    volume_24h: Option<Value>,
 }
 
 #[derive(Debug)]
@@ -168,6 +219,63 @@ struct ResolvedMarket {
     question: String,
     outcomes: Vec<String>,
     market_ids: Vec<String>,
+}
+
+#[derive(Debug, Clone)]
+struct ScanSeed {
+    slug: String,
+    question: String,
+    volume_24h: f64,
+    token_leg_a: String,
+    token_leg_b: String,
+}
+
+#[derive(Debug, Clone)]
+struct ComplementScanCandidate {
+    slug: String,
+    question: String,
+    volume_24h: f64,
+    token_leg_a: String,
+    token_leg_b: String,
+    ask_leg_a: Decimal,
+    ask_leg_b: Decimal,
+    implied_cost: Decimal,
+    edge_bps: i64,
+}
+
+#[derive(Debug, Clone)]
+struct ComplementScanSnapshot {
+    ts_ms: i64,
+    scanned_markets: usize,
+    candidates: Vec<ComplementScanCandidate>,
+}
+
+#[derive(Debug, Clone)]
+struct ActiveMarketSelection {
+    market_ids: Vec<String>,
+    market_slug: Option<String>,
+    edge_bps: Option<i64>,
+    implied_cost: Option<Decimal>,
+}
+
+impl ActiveMarketSelection {
+    fn from_manual(market_ids: Vec<String>, market_slug: Option<String>) -> Self {
+        Self {
+            market_ids,
+            market_slug,
+            edge_bps: None,
+            implied_cost: None,
+        }
+    }
+
+    fn from_candidate(candidate: &ComplementScanCandidate) -> Self {
+        Self {
+            market_ids: vec![candidate.token_leg_a.clone(), candidate.token_leg_b.clone()],
+            market_slug: Some(candidate.slug.clone()),
+            edge_bps: Some(candidate.edge_bps),
+            implied_cost: Some(candidate.implied_cost),
+        }
+    }
 }
 
 #[derive(Default)]
@@ -181,6 +289,8 @@ struct RunStats {
     data_integrity_errors: usize,
     data_integrity_schema_errors: usize,
     data_integrity_invariant_errors: usize,
+    candidate_pool_updates: usize,
+    candidate_pool_switches: usize,
 }
 
 struct RuntimeHealth {
@@ -432,6 +542,48 @@ fn parse_embedded_json_string_array(raw: &str, field_name: &str) -> Result<Vec<S
     Ok(values)
 }
 
+fn parse_string_array_field(value: Option<&Value>, field_name: &str) -> Result<Vec<String>> {
+    let Some(value) = value else {
+        return Err(anyhow!("missing {field_name}"));
+    };
+
+    match value {
+        Value::String(raw) => parse_embedded_json_string_array(raw, field_name),
+        Value::Array(items) => {
+            let values: Vec<String> = items
+                .iter()
+                .filter_map(Value::as_str)
+                .map(str::trim)
+                .filter(|item| !item.is_empty())
+                .map(ToString::to_string)
+                .collect();
+            if values.is_empty() {
+                return Err(anyhow!("{field_name} is empty"));
+            }
+            Ok(values)
+        }
+        other => Err(anyhow!(
+            "invalid {field_name} type for string array: {}",
+            other
+        )),
+    }
+}
+
+fn parse_optional_string_field(value: Option<&Value>) -> Option<String> {
+    match value {
+        Some(Value::String(raw)) => {
+            let trimmed = raw.trim();
+            if trimmed.is_empty() {
+                None
+            } else {
+                Some(trimmed.to_string())
+            }
+        }
+        Some(Value::Number(raw)) => Some(raw.to_string()),
+        _ => None,
+    }
+}
+
 fn parse_decimal_from_json(value: &Value) -> Option<Decimal> {
     if let Some(raw) = value.as_str() {
         return raw.parse::<Decimal>().ok();
@@ -498,19 +650,14 @@ fn resolve_market_from_records(
 ) -> Result<ResolvedMarket> {
     let selected = records
         .iter()
-        .find(|record| record.slug == slug)
+        .find(|record| parse_optional_string_field(record.slug.as_ref()).as_deref() == Some(slug))
         .ok_or_else(|| anyhow!("market slug not found: {slug}"))?;
 
-    let token_ids_raw = selected
-        .clob_token_ids
-        .as_deref()
-        .ok_or_else(|| anyhow!("market {slug} missing clobTokenIds"))?;
-    let mut token_ids = parse_embedded_json_string_array(token_ids_raw, "clobTokenIds")?;
+    let mut token_ids = parse_string_array_field(selected.clob_token_ids.as_ref(), "clobTokenIds")
+        .map_err(|e| anyhow!("market {slug} missing or invalid clobTokenIds: {e}"))?;
 
-    let outcomes = match selected.outcomes.as_deref() {
-        Some(raw) => parse_embedded_json_string_array(raw, "outcomes").unwrap_or_default(),
-        None => Vec::new(),
-    };
+    let outcomes =
+        parse_string_array_field(selected.outcomes.as_ref(), "outcomes").unwrap_or_default();
 
     let mut seen = HashSet::new();
     token_ids.retain(|id| seen.insert(id.clone()));
@@ -519,43 +666,461 @@ fn resolve_market_from_records(
         return Err(anyhow!("market {slug} has no valid token ids"));
     }
 
+    let question =
+        parse_optional_string_field(selected.question.as_ref()).unwrap_or_else(|| slug.to_string());
+
     Ok(ResolvedMarket {
-        question: selected
-            .question
-            .clone()
-            .unwrap_or_else(|| slug.to_string()),
+        question,
         outcomes,
         market_ids: token_ids,
     })
 }
 
+fn parse_gamma_market_records(
+    payload_bytes: &[u8],
+    context: &str,
+) -> Result<Vec<GammaMarketRecord>> {
+    let payload: Value = serde_json::from_slice(payload_bytes).map_err(|e| {
+        let prefix_len = payload_bytes.len().min(120);
+        let prefix = String::from_utf8_lossy(&payload_bytes[..prefix_len]);
+        anyhow!("invalid gamma response for {context}: {e}; body_prefix={prefix:?}")
+    })?;
+
+    let records_raw = if let Some(records) = payload.as_array() {
+        records.clone()
+    } else if let Some(records) = payload.get("data").and_then(Value::as_array) {
+        records.clone()
+    } else {
+        return Err(anyhow!(
+            "invalid gamma response for {context}: expected array or object.data array"
+        ));
+    };
+
+    Ok(records_raw
+        .iter()
+        .filter_map(|item| serde_json::from_value::<GammaMarketRecord>(item.clone()).ok())
+        .collect())
+}
+
+async fn fetch_gamma_market_records(
+    client: &Client,
+    query: &[(&str, String)],
+    timeout_ms: u64,
+    context: &str,
+) -> Result<Vec<GammaMarketRecord>> {
+    let mut last_error = anyhow!("unknown gamma fetch error");
+    for attempt in 1..=GAMMA_FETCH_MAX_ATTEMPTS {
+        let fetch_result: Result<Vec<GammaMarketRecord>> = async {
+            let response = client
+                .get(GAMMA_MARKETS_URL)
+                .header("Accept-Encoding", "identity")
+                .query(query)
+                .timeout(Duration::from_millis(timeout_ms))
+                .send()
+                .await
+                .map_err(|e| anyhow!("gamma request failed for {context}: {e}"))?;
+
+            if !response.status().is_success() {
+                return Err(anyhow!(
+                    "gamma request failed for {context} with status {}",
+                    response.status()
+                ));
+            }
+
+            let payload_bytes = response
+                .bytes()
+                .await
+                .map_err(|e| anyhow!("failed reading gamma response for {context}: {e}"))?;
+            parse_gamma_market_records(&payload_bytes, context)
+        }
+        .await;
+
+        match fetch_result {
+            Ok(records) => return Ok(records),
+            Err(err) => {
+                last_error = err;
+                if attempt < GAMMA_FETCH_MAX_ATTEMPTS {
+                    let delay_ms = GAMMA_FETCH_RETRY_BASE_DELAY_MS * attempt as u64;
+                    warn!(
+                        event_name = "gamma_market_fetch_retry",
+                        gamma_context = %context,
+                        attempt,
+                        max_attempts = GAMMA_FETCH_MAX_ATTEMPTS,
+                        retry_delay_ms = delay_ms,
+                        error = %last_error,
+                        "gamma_market_fetch_retry"
+                    );
+                    sleep(Duration::from_millis(delay_ms)).await;
+                }
+            }
+        }
+    }
+
+    Err(anyhow!(
+        "gamma request failed for {context} after {} attempts: {last_error}",
+        GAMMA_FETCH_MAX_ATTEMPTS
+    ))
+}
+
 async fn resolve_market_ids_from_slug(slug: &str) -> Result<ResolvedMarket> {
     let client = Client::new();
+    let query = vec![
+        ("slug", slug.to_string()),
+        ("limit", "20".to_string()),
+        ("active", "true".to_string()),
+        ("closed", "false".to_string()),
+    ];
+    let records =
+        fetch_gamma_market_records(&client, &query, 10_000, &format!("slug={slug}")).await?;
+
+    resolve_market_from_records(&records, slug)
+}
+
+fn parse_scan_seed(record: &GammaMarketRecord) -> Option<ScanSeed> {
+    let slug = parse_optional_string_field(record.slug.as_ref())?;
+    let slug = slug.trim();
+    if slug.is_empty() {
+        return None;
+    }
+
+    let mut token_ids =
+        parse_string_array_field(record.clob_token_ids.as_ref(), "clobTokenIds").ok()?;
+    let mut seen = HashSet::new();
+    token_ids.retain(|id| seen.insert(id.clone()));
+    if token_ids.len() < 2 {
+        return None;
+    }
+
+    let volume_24h = match record.volume_24h.as_ref() {
+        Some(Value::String(raw)) => raw.parse::<f64>().unwrap_or(0.0),
+        Some(Value::Number(raw)) => raw.as_f64().unwrap_or(0.0),
+        _ => 0.0,
+    };
+
+    Some(ScanSeed {
+        slug: slug.to_string(),
+        question: parse_optional_string_field(record.question.as_ref())
+            .unwrap_or_else(|| slug.to_string()),
+        volume_24h,
+        token_leg_a: token_ids[0].clone(),
+        token_leg_b: token_ids[1].clone(),
+    })
+}
+
+fn edge_bps_from_implied_cost(implied_cost: Decimal) -> i64 {
+    let edge = ((Decimal::ONE - implied_cost) * Decimal::new(10_000, 0)).round_dp(0);
+    edge.to_string().parse::<i64>().unwrap_or(0)
+}
+
+async fn fetch_best_ask_price(
+    client: &Client,
+    rest_url: &str,
+    token_id: &str,
+    timeout_ms: u64,
+) -> Result<Option<Decimal>> {
+    let request_url = format!("{}/book", rest_url.trim_end_matches('/'));
     let response = client
-        .get(GAMMA_MARKETS_URL)
-        .query(&[
-            ("slug", slug),
-            ("limit", "20"),
-            ("active", "true"),
-            ("closed", "false"),
-        ])
+        .get(request_url)
+        .query(&[("token_id", token_id)])
+        .timeout(Duration::from_millis(timeout_ms))
         .send()
         .await
-        .map_err(|e| anyhow!("gamma market query failed for slug={slug}: {e}"))?;
+        .map_err(|e| anyhow!("book request failed for token_id={token_id}: {e}"))?;
 
     if !response.status().is_success() {
         return Err(anyhow!(
-            "gamma market query failed for slug={slug} with status {}",
+            "book request failed for token_id={token_id} with status {}",
             response.status()
         ));
     }
 
-    let records: Vec<GammaMarketRecord> = response
+    let body: Value = response
         .json()
         .await
-        .map_err(|e| anyhow!("invalid gamma response for slug={slug}: {e}"))?;
+        .map_err(|e| anyhow!("invalid /book payload for token_id={token_id}: {e}"))?;
 
-    resolve_market_from_records(&records, slug)
+    let asks = body
+        .get("asks")
+        .and_then(Value::as_array)
+        .cloned()
+        .unwrap_or_default();
+
+    let mut best_ask: Option<Decimal> = None;
+    for ask in asks {
+        let Some(price) = ask.get("price").and_then(parse_decimal_from_json) else {
+            continue;
+        };
+        if price <= Decimal::ZERO {
+            continue;
+        }
+        best_ask = Some(match best_ask {
+            Some(current) => current.min(price),
+            None => price,
+        });
+    }
+
+    Ok(best_ask)
+}
+
+async fn evaluate_scan_seed(
+    client: &Client,
+    rest_url: &str,
+    timeout_ms: u64,
+    seed: ScanSeed,
+) -> Result<Option<ComplementScanCandidate>> {
+    let (ask_a_res, ask_b_res) = tokio::join!(
+        fetch_best_ask_price(client, rest_url, &seed.token_leg_a, timeout_ms),
+        fetch_best_ask_price(client, rest_url, &seed.token_leg_b, timeout_ms)
+    );
+
+    let ask_leg_a = match ask_a_res? {
+        Some(value) => value,
+        None => return Ok(None),
+    };
+    let ask_leg_b = match ask_b_res? {
+        Some(value) => value,
+        None => return Ok(None),
+    };
+
+    let implied_cost = ask_leg_a + ask_leg_b;
+    let edge_bps = edge_bps_from_implied_cost(implied_cost);
+
+    Ok(Some(ComplementScanCandidate {
+        slug: seed.slug,
+        question: seed.question,
+        volume_24h: seed.volume_24h,
+        token_leg_a: seed.token_leg_a,
+        token_leg_b: seed.token_leg_b,
+        ask_leg_a,
+        ask_leg_b,
+        implied_cost,
+        edge_bps,
+    }))
+}
+
+async fn scan_complement_candidates(cfg: &AppConfig) -> Result<ComplementScanSnapshot> {
+    let client = Client::new();
+    let gamma_timeout_ms = (cfg.scan_request_timeout_ms.saturating_mul(4)).max(10_000);
+    let query = vec![
+        ("active", "true".to_string()),
+        ("closed", "false".to_string()),
+        ("limit", cfg.scan_market_limit.to_string()),
+    ];
+    let records = fetch_gamma_market_records(
+        &client,
+        &query,
+        gamma_timeout_ms,
+        &format!(
+            "market-scan(active=true,closed=false,limit={})",
+            cfg.scan_market_limit
+        ),
+    )
+    .await?;
+
+    let mut seeds: Vec<ScanSeed> = records.iter().filter_map(parse_scan_seed).collect();
+    seeds.sort_by(|a, b| b.volume_24h.total_cmp(&a.volume_24h));
+    seeds.truncate(cfg.scan_top_volume);
+
+    let scanned_markets = seeds.len();
+    if scanned_markets == 0 {
+        return Ok(ComplementScanSnapshot {
+            ts_ms: domain::now_ms(),
+            scanned_markets: 0,
+            candidates: Vec::new(),
+        });
+    }
+
+    let mut candidates = Vec::new();
+    let mut join_set = JoinSet::new();
+    let worker_limit = cfg.scan_max_workers.max(1);
+    let mut in_flight = 0usize;
+    let mut seed_iter = seeds.into_iter();
+
+    while in_flight < worker_limit {
+        let Some(seed) = seed_iter.next() else {
+            break;
+        };
+        let client_for_task = client.clone();
+        let rest_url = cfg.market_rest_url.clone();
+        let timeout_ms = cfg.scan_request_timeout_ms;
+        join_set.spawn(async move {
+            evaluate_scan_seed(&client_for_task, &rest_url, timeout_ms, seed).await
+        });
+        in_flight += 1;
+    }
+
+    while in_flight > 0 {
+        let joined = join_set
+            .join_next()
+            .await
+            .ok_or_else(|| anyhow!("scan worker set unexpectedly empty"))?;
+        in_flight -= 1;
+
+        match joined {
+            Ok(Ok(Some(candidate))) => candidates.push(candidate),
+            Ok(Ok(None)) => {}
+            Ok(Err(err)) => {
+                warn!(error = %err, event_name = "candidate_scan_seed_failed", "candidate_scan_seed_failed");
+            }
+            Err(err) => {
+                warn!(error = %err, event_name = "candidate_scan_worker_join_failed", "candidate_scan_worker_join_failed");
+            }
+        }
+
+        while in_flight < worker_limit {
+            let Some(seed) = seed_iter.next() else {
+                break;
+            };
+            let client_for_task = client.clone();
+            let rest_url = cfg.market_rest_url.clone();
+            let timeout_ms = cfg.scan_request_timeout_ms;
+            join_set.spawn(async move {
+                evaluate_scan_seed(&client_for_task, &rest_url, timeout_ms, seed).await
+            });
+            in_flight += 1;
+        }
+    }
+
+    candidates.sort_by(|a, b| {
+        b.edge_bps
+            .cmp(&a.edge_bps)
+            .then_with(|| a.implied_cost.cmp(&b.implied_cost))
+            .then_with(|| b.volume_24h.total_cmp(&a.volume_24h))
+    });
+    candidates.retain(|candidate| candidate.edge_bps >= cfg.scan_min_edge_bps);
+    candidates.truncate(cfg.scan_candidate_pool_size);
+
+    Ok(ComplementScanSnapshot {
+        ts_ms: domain::now_ms(),
+        scanned_markets,
+        candidates,
+    })
+}
+
+fn should_switch_candidate(
+    active: &ActiveMarketSelection,
+    best: &ComplementScanCandidate,
+    min_improvement_bps: i64,
+) -> bool {
+    let target_market_ids = vec![best.token_leg_a.clone(), best.token_leg_b.clone()];
+    if active.market_ids == target_market_ids {
+        return false;
+    }
+
+    let Some(active_edge_bps) = active.edge_bps else {
+        return true;
+    };
+    best.edge_bps - active_edge_bps >= min_improvement_bps
+}
+
+async fn apply_candidate_snapshot(
+    run_id: &str,
+    cfg: &mut AppConfig,
+    snapshot: ComplementScanSnapshot,
+    active_selection: &mut ActiveMarketSelection,
+    ingestion: &mut IngestionRuntime,
+    strategy: &mut StrategyEngine,
+    market_state: &mut MarketStateStore,
+) -> Result<bool> {
+    let top_slug = snapshot
+        .candidates
+        .first()
+        .map(|candidate| candidate.slug.as_str())
+        .unwrap_or("none");
+    let top_edge_bps = snapshot
+        .candidates
+        .first()
+        .map(|candidate| candidate.edge_bps);
+
+    info!(
+        event_name = "candidate_pool_updated",
+        run_id = %run_id,
+        scanned_markets = snapshot.scanned_markets,
+        candidate_count = snapshot.candidates.len(),
+        top_slug = %top_slug,
+        top_edge_bps = ?top_edge_bps,
+        ts_ms = snapshot.ts_ms,
+        "candidate_pool_updated"
+    );
+
+    let Some(best) = snapshot.candidates.first() else {
+        return Ok(false);
+    };
+    if !should_switch_candidate(active_selection, best, cfg.scan_switch_min_improvement_bps) {
+        return Ok(false);
+    }
+
+    info!(
+        event_name = "candidate_pool_switch_triggered",
+        run_id = %run_id,
+        from_market_ids = ?active_selection.market_ids,
+        to_market_ids = ?vec![best.token_leg_a.clone(), best.token_leg_b.clone()],
+        from_slug = ?active_selection.market_slug,
+        to_slug = %best.slug,
+        from_edge_bps = ?active_selection.edge_bps,
+        to_edge_bps = best.edge_bps,
+        to_ask_leg_a = %best.ask_leg_a,
+        to_ask_leg_b = %best.ask_leg_b,
+        from_implied_cost = ?active_selection.implied_cost,
+        to_implied_cost = %best.implied_cost,
+        "candidate_pool_switch_triggered"
+    );
+
+    ingestion.shutdown(2_000).await?;
+    cfg.market_ids = vec![best.token_leg_a.clone(), best.token_leg_b.clone()];
+    cfg.market_slug = Some(best.slug.clone());
+    *ingestion = build_runtime(run_id, cfg);
+    ingestion.connect().await?;
+
+    *strategy = StrategyEngine::from_builtin_ids(
+        &cfg.strategies,
+        cfg.min_edge_bps,
+        cfg.fee_bps,
+        &cfg.market_ids,
+    )?;
+    *market_state = MarketStateStore::new();
+    *active_selection = ActiveMarketSelection::from_candidate(best);
+
+    info!(
+        event_name = "candidate_pool_switch_applied",
+        run_id = %run_id,
+        active_slug = ?active_selection.market_slug,
+        active_market_ids = ?active_selection.market_ids,
+        active_edge_bps = ?active_selection.edge_bps,
+        active_implied_cost = ?active_selection.implied_cost,
+        "candidate_pool_switch_applied"
+    );
+
+    Ok(true)
+}
+
+fn spawn_candidate_scanner(
+    run_id: String,
+    cfg: AppConfig,
+) -> mpsc::Receiver<ComplementScanSnapshot> {
+    let (tx, rx) = mpsc::channel(4);
+    tokio::spawn(async move {
+        loop {
+            sleep(Duration::from_millis(cfg.scan_interval_ms)).await;
+            match scan_complement_candidates(&cfg).await {
+                Ok(snapshot) => {
+                    if tx.send(snapshot).await.is_err() {
+                        break;
+                    }
+                }
+                Err(err) => {
+                    warn!(
+                        event_name = "candidate_pool_scan_failed",
+                        run_id = %run_id,
+                        error = %err,
+                        "candidate_pool_scan_failed"
+                    );
+                }
+            }
+        }
+    });
+
+    rx
 }
 
 fn parse_args() -> Result<AppConfig> {
@@ -577,6 +1142,12 @@ fn parse_args() -> Result<AppConfig> {
                     .next()
                     .ok_or_else(|| anyhow!("--source requires a value"))?;
                 cfg.source = MarketSource::parse(&value)?;
+            }
+            "--market-select-mode" => {
+                let value = args
+                    .next()
+                    .ok_or_else(|| anyhow!("--market-select-mode requires a value"))?;
+                cfg.market_select_mode = MarketSelectMode::parse(&value)?;
             }
             "--market-ids" => {
                 let value = args
@@ -703,6 +1274,54 @@ fn parse_args() -> Result<AppConfig> {
                 })?;
                 cfg.data_integrity_alert_consecutive = value.parse::<usize>()?;
             }
+            "--scan-market-limit" => {
+                let value = args
+                    .next()
+                    .ok_or_else(|| anyhow!("--scan-market-limit requires a value"))?;
+                cfg.scan_market_limit = value.parse::<usize>()?;
+            }
+            "--scan-top-volume" => {
+                let value = args
+                    .next()
+                    .ok_or_else(|| anyhow!("--scan-top-volume requires a value"))?;
+                cfg.scan_top_volume = value.parse::<usize>()?;
+            }
+            "--scan-max-workers" => {
+                let value = args
+                    .next()
+                    .ok_or_else(|| anyhow!("--scan-max-workers requires a value"))?;
+                cfg.scan_max_workers = value.parse::<usize>()?;
+            }
+            "--scan-interval-ms" => {
+                let value = args
+                    .next()
+                    .ok_or_else(|| anyhow!("--scan-interval-ms requires a value"))?;
+                cfg.scan_interval_ms = value.parse::<u64>()?;
+            }
+            "--scan-min-edge-bps" => {
+                let value = args
+                    .next()
+                    .ok_or_else(|| anyhow!("--scan-min-edge-bps requires a value"))?;
+                cfg.scan_min_edge_bps = value.parse::<i64>()?;
+            }
+            "--scan-candidate-pool-size" => {
+                let value = args
+                    .next()
+                    .ok_or_else(|| anyhow!("--scan-candidate-pool-size requires a value"))?;
+                cfg.scan_candidate_pool_size = value.parse::<usize>()?;
+            }
+            "--scan-switch-min-improvement-bps" => {
+                let value = args
+                    .next()
+                    .ok_or_else(|| anyhow!("--scan-switch-min-improvement-bps requires a value"))?;
+                cfg.scan_switch_min_improvement_bps = value.parse::<i64>()?;
+            }
+            "--scan-request-timeout-ms" => {
+                let value = args
+                    .next()
+                    .ok_or_else(|| anyhow!("--scan-request-timeout-ms requires a value"))?;
+                cfg.scan_request_timeout_ms = value.parse::<u64>()?;
+            }
             "--output" => {
                 cfg.output_path = args
                     .next()
@@ -722,16 +1341,35 @@ fn parse_args() -> Result<AppConfig> {
         return Err(anyhow!("--market-slug requires --source polymarket"));
     }
 
+    if matches!(cfg.market_select_mode, MarketSelectMode::Auto)
+        && !matches!(cfg.source, MarketSource::Polymarket)
+    {
+        return Err(anyhow!(
+            "--market-select-mode auto requires --source polymarket"
+        ));
+    }
+
     if matches!(cfg.source, MarketSource::Polymarket) {
-        if market_slug_set && market_ids_set {
-            return Err(anyhow!(
-                "use either --market-ids or --market-slug for polymarket source"
-            ));
-        }
-        if !market_slug_set && !market_ids_set {
-            return Err(anyhow!(
-                "--source polymarket requires --market-ids or --market-slug"
-            ));
+        match cfg.market_select_mode {
+            MarketSelectMode::Manual => {
+                if market_slug_set && market_ids_set {
+                    return Err(anyhow!(
+                        "use either --market-ids or --market-slug for polymarket source"
+                    ));
+                }
+                if !market_slug_set && !market_ids_set {
+                    return Err(anyhow!(
+                        "--source polymarket requires --market-ids or --market-slug when market-select-mode=manual"
+                    ));
+                }
+            }
+            MarketSelectMode::Auto => {
+                if market_slug_set || market_ids_set {
+                    return Err(anyhow!(
+                        "--market-select-mode auto does not accept --market-ids/--market-slug; selection is handled by scanner"
+                    ));
+                }
+            }
         }
     }
 
@@ -756,6 +1394,24 @@ fn parse_args() -> Result<AppConfig> {
     if cfg.data_integrity_alert_consecutive == 0 {
         return Err(anyhow!("--data-integrity-alert-consecutive must be > 0"));
     }
+    if cfg.scan_market_limit == 0 {
+        return Err(anyhow!("--scan-market-limit must be > 0"));
+    }
+    if cfg.scan_top_volume == 0 {
+        return Err(anyhow!("--scan-top-volume must be > 0"));
+    }
+    if cfg.scan_max_workers == 0 {
+        return Err(anyhow!("--scan-max-workers must be > 0"));
+    }
+    if cfg.scan_interval_ms == 0 {
+        return Err(anyhow!("--scan-interval-ms must be > 0"));
+    }
+    if cfg.scan_candidate_pool_size == 0 {
+        return Err(anyhow!("--scan-candidate-pool-size must be > 0"));
+    }
+    if cfg.scan_request_timeout_ms == 0 {
+        return Err(anyhow!("--scan-request-timeout-ms must be > 0"));
+    }
 
     Ok(cfg)
 }
@@ -767,6 +1423,8 @@ fn print_help() {
            --run-mode <low-latency|debug-replay>\n\
                                          Runtime profile (default: low-latency)\n\
            --source <mock|polymarket>    Data source (default: mock)\n\
+           --market-select-mode <manual|auto>\n\
+                                         Market selection mode (default: manual)\n\
            --market-ids <id1,id2>        Subscribed token/market ids\n\
            --strategies <s1,s2>          Enabled strategy plugins (default: book_edge_v1)\n\
            --market-slug <slug>          Resolve slug to all outcome token ids (polymarket)\n\
@@ -793,6 +1451,17 @@ fn print_help() {
                                          Alert rule: minimum raw samples before ratio alert (default: 20)\n\
            --data-integrity-alert-consecutive <N>\n\
                                          Alert rule: consecutive integrity errors threshold (default: 3)\n\
+           --scan-market-limit <N>       Auto-mode scanner: gamma fetch size (default: 500)\n\
+           --scan-top-volume <N>         Auto-mode scanner: top N by volume to inspect (default: 120)\n\
+           --scan-max-workers <N>        Auto-mode scanner: max concurrent /book workers (default: 16)\n\
+           --scan-interval-ms <MS>       Auto-mode scanner: refresh interval (default: 15000)\n\
+           --scan-min-edge-bps <BPS>     Auto-mode scanner: candidate filter threshold (default: -20)\n\
+           --scan-candidate-pool-size <N>\n\
+                                         Auto-mode scanner: retained candidate pool size (default: 20)\n\
+           --scan-switch-min-improvement-bps <BPS>\n\
+                                         Auto-mode scanner: min edge improvement to switch market (default: 2)\n\
+           --scan-request-timeout-ms <MS>\n\
+                                         Auto-mode scanner: per-request timeout (default: 3000)\n\
            --output <PATH>               JSONL output path (default: data/events.jsonl)\n"
     );
 }
@@ -850,6 +1519,7 @@ fn build_runtime(run_id: &str, cfg: &AppConfig) -> IngestionRuntime {
 async fn main() -> Result<()> {
     let _guard = init_tracing();
     let mut cfg = parse_args()?;
+    let run_id = Uuid::new_v4().to_string();
     let persist_full_events = cfg.run_mode.persist_full_events();
     let business_logs_enabled = cfg.emit_business_logs && persist_full_events;
 
@@ -861,28 +1531,73 @@ async fn main() -> Result<()> {
         );
     }
 
+    let mut candidate_updates: Option<mpsc::Receiver<ComplementScanSnapshot>> = None;
+    let mut active_selection =
+        ActiveMarketSelection::from_manual(cfg.market_ids.clone(), cfg.market_slug.clone());
+
     if matches!(cfg.source, MarketSource::Polymarket) {
-        if let Some(slug) = cfg.market_slug.clone() {
-            let resolved = resolve_market_ids_from_slug(&slug).await?;
-            info!(
-                market_slug = %slug,
-                question = %resolved.question,
-                outcomes = ?resolved.outcomes,
-                resolved_market_ids = ?resolved.market_ids,
-                "market slug resolved"
-            );
-            cfg.market_ids = resolved.market_ids;
+        match cfg.market_select_mode {
+            MarketSelectMode::Manual => {
+                if let Some(slug) = cfg.market_slug.clone() {
+                    let resolved = resolve_market_ids_from_slug(&slug).await?;
+                    info!(
+                        market_slug = %slug,
+                        question = %resolved.question,
+                        outcomes = ?resolved.outcomes,
+                        resolved_market_ids = ?resolved.market_ids,
+                        "market slug resolved"
+                    );
+                    cfg.market_ids = resolved.market_ids;
+                    active_selection =
+                        ActiveMarketSelection::from_manual(cfg.market_ids.clone(), Some(slug));
+                } else {
+                    active_selection = ActiveMarketSelection::from_manual(
+                        cfg.market_ids.clone(),
+                        cfg.market_slug.clone(),
+                    );
+                }
+            }
+            MarketSelectMode::Auto => {
+                let initial_snapshot = scan_complement_candidates(&cfg).await?;
+                let best = initial_snapshot.candidates.first().ok_or_else(|| {
+                    anyhow!(
+                        "auto market selection found no candidates (scan_top_volume={}, scan_min_edge_bps={})",
+                        cfg.scan_top_volume,
+                        cfg.scan_min_edge_bps
+                    )
+                })?;
+
+                info!(
+                    event_name = "candidate_pool_bootstrap",
+                    run_id = %run_id,
+                    scanned_markets = initial_snapshot.scanned_markets,
+                    candidate_count = initial_snapshot.candidates.len(),
+                    selected_slug = %best.slug,
+                    selected_question = %best.question,
+                    selected_ask_leg_a = %best.ask_leg_a,
+                    selected_ask_leg_b = %best.ask_leg_b,
+                    selected_edge_bps = best.edge_bps,
+                    selected_implied_cost = %best.implied_cost,
+                    selected_market_ids = ?vec![best.token_leg_a.clone(), best.token_leg_b.clone()],
+                    "candidate_pool_bootstrap"
+                );
+
+                cfg.market_ids = vec![best.token_leg_a.clone(), best.token_leg_b.clone()];
+                cfg.market_slug = Some(best.slug.clone());
+                active_selection = ActiveMarketSelection::from_candidate(best);
+                candidate_updates = Some(spawn_candidate_scanner(run_id.clone(), cfg.clone()));
+            }
         }
     }
-
-    let run_id = Uuid::new_v4().to_string();
 
     info!(
         run_id = %run_id,
         run_mode = ?cfg.run_mode,
         source = ?cfg.source,
+        market_select_mode = ?cfg.market_select_mode,
         market_slug = ?cfg.market_slug,
         market_ids = ?cfg.market_ids,
+        active_market_ids = ?active_selection.market_ids,
         strategies = ?cfg.strategies,
         max_events = cfg.max_events,
         event_delay_ms = cfg.event_delay_ms,
@@ -900,6 +1615,14 @@ async fn main() -> Result<()> {
         data_integrity_alert_rate = cfg.data_integrity_alert_rate,
         data_integrity_alert_min_samples = cfg.data_integrity_alert_min_samples,
         data_integrity_alert_consecutive = cfg.data_integrity_alert_consecutive,
+        scan_market_limit = cfg.scan_market_limit,
+        scan_top_volume = cfg.scan_top_volume,
+        scan_max_workers = cfg.scan_max_workers,
+        scan_interval_ms = cfg.scan_interval_ms,
+        scan_min_edge_bps = cfg.scan_min_edge_bps,
+        scan_candidate_pool_size = cfg.scan_candidate_pool_size,
+        scan_switch_min_improvement_bps = cfg.scan_switch_min_improvement_bps,
+        scan_request_timeout_ms = cfg.scan_request_timeout_ms,
         ws_url = %cfg.market_ws_url,
         rest_url = %cfg.market_rest_url,
         output = %cfg.output_path,
@@ -946,7 +1669,49 @@ async fn main() -> Result<()> {
 
     ingestion.connect().await?;
 
-    while let Some(raw) = ingestion.next_ordered().await? {
+    'run: loop {
+        let maybe_raw = if let Some(candidate_rx) = candidate_updates.as_mut() {
+            tokio::select! {
+                candidate_snapshot = candidate_rx.recv() => {
+                    match candidate_snapshot {
+                        Some(snapshot) => {
+                            stats.candidate_pool_updates += 1;
+                            if apply_candidate_snapshot(
+                                &run_id,
+                                &mut cfg,
+                                snapshot,
+                                &mut active_selection,
+                                &mut ingestion,
+                                &mut strategy,
+                                &mut market_state,
+                            )
+                            .await?
+                            {
+                                stats.candidate_pool_switches += 1;
+                            }
+                            continue 'run;
+                        }
+                        None => {
+                            warn!(
+                                event_name = "candidate_pool_scanner_stopped",
+                                run_id = %run_id,
+                                "candidate_pool_scanner_stopped"
+                            );
+                            candidate_updates = None;
+                            ingestion.next_ordered().await?
+                        }
+                    }
+                }
+                raw = ingestion.next_ordered() => raw?,
+            }
+        } else {
+            ingestion.next_ordered().await?
+        };
+
+        let Some(raw) = maybe_raw else {
+            break;
+        };
+
         health.record_raw_message(domain::now_ms());
         stats.raw_messages += 1;
         debug!(
@@ -1121,10 +1886,15 @@ async fn main() -> Result<()> {
     info!(
         run_id = %run_id,
         run_mode = ?cfg.run_mode,
+        market_select_mode = ?cfg.market_select_mode,
+        active_market_ids = ?active_selection.market_ids,
+        active_market_slug = ?active_selection.market_slug,
         raw_messages = stats.raw_messages,
         market_events = stats.market_events,
         opportunities = stats.opportunities,
         execution_events = stats.execution_events,
+        candidate_pool_updates = stats.candidate_pool_updates,
+        candidate_pool_switches = stats.candidate_pool_switches,
         risk_rejections = stats.risk_rejections,
         data_integrity_errors = stats.data_integrity_errors,
         data_integrity_schema_errors = stats.data_integrity_schema_errors,
@@ -1138,12 +1908,15 @@ async fn main() -> Result<()> {
     );
 
     println!(
-        "Run finished. run_id={run_id} mode={:?} raw={} market={} opp={} exec={} risk_reject={} exposure={} data_integrity={} persisted={} output={}",
+        "Run finished. run_id={run_id} mode={:?} select_mode={:?} raw={} market={} opp={} exec={} pool_updates={} pool_switches={} risk_reject={} exposure={} data_integrity={} persisted={} output={}",
         cfg.run_mode,
+        cfg.market_select_mode,
         stats.raw_messages,
         stats.market_events,
         stats.opportunities,
         stats.execution_events,
+        stats.candidate_pool_updates,
+        stats.candidate_pool_switches,
         stats.risk_rejections,
         risk_guard.total_exposure(),
         stats.data_integrity_errors,
@@ -1204,10 +1977,11 @@ mod tests {
     #[test]
     fn resolve_market_from_records_extracts_token_ids() {
         let records = vec![GammaMarketRecord {
-            slug: "my-market".to_string(),
-            question: Some("Q".to_string()),
-            outcomes: Some("[\"Yes\",\"No\"]".to_string()),
-            clob_token_ids: Some("[\"id-yes\",\"id-no\"]".to_string()),
+            slug: Some(serde_json::json!("my-market")),
+            question: Some(serde_json::json!("Q")),
+            outcomes: Some(serde_json::json!("[\"Yes\",\"No\"]")),
+            clob_token_ids: Some(serde_json::json!("[\"id-yes\",\"id-no\"]")),
+            volume_24h: Some(serde_json::json!(123.0)),
         }];
 
         let resolved = resolve_market_from_records(&records, "my-market").expect("must resolve");
@@ -1221,15 +1995,83 @@ mod tests {
     #[test]
     fn resolve_market_from_records_rejects_unknown_slug() {
         let records = vec![GammaMarketRecord {
-            slug: "other-market".to_string(),
+            slug: Some(serde_json::json!("other-market")),
             question: None,
-            outcomes: Some("[\"Yes\",\"No\"]".to_string()),
-            clob_token_ids: Some("[\"id-yes\",\"id-no\"]".to_string()),
+            outcomes: Some(serde_json::json!("[\"Yes\",\"No\"]")),
+            clob_token_ids: Some(serde_json::json!("[\"id-yes\",\"id-no\"]")),
+            volume_24h: None,
         }];
 
         let err = resolve_market_from_records(&records, "missing-market")
             .expect_err("should fail on unknown slug");
         assert!(err.to_string().contains("market slug not found"));
+    }
+
+    #[test]
+    fn parse_scan_seed_extracts_first_two_unique_legs() {
+        let record = GammaMarketRecord {
+            slug: Some(serde_json::json!("scan-market")),
+            question: Some(serde_json::json!("Scan Question")),
+            outcomes: Some(serde_json::json!("[\"Yes\",\"No\"]")),
+            clob_token_ids: Some(serde_json::json!("[\"id-a\",\"id-a\",\"id-b\"]")),
+            volume_24h: Some(serde_json::json!("77.0")),
+        };
+
+        let seed = parse_scan_seed(&record).expect("seed should parse");
+        assert_eq!(seed.token_leg_a, "id-a");
+        assert_eq!(seed.token_leg_b, "id-b");
+        assert_eq!(seed.volume_24h, 77.0);
+    }
+
+    #[test]
+    fn parse_gamma_market_records_accepts_data_wrapped_payload() {
+        let payload = serde_json::json!({
+            "data": [
+                {
+                    "slug": "wrapped-market",
+                    "question": "Wrapped",
+                    "clobTokenIds": "[\"id-a\",\"id-b\"]",
+                    "outcomes": "[\"Yes\",\"No\"]"
+                }
+            ]
+        });
+        let payload_bytes = serde_json::to_vec(&payload).expect("json");
+        let records = parse_gamma_market_records(&payload_bytes, "test-context")
+            .expect("wrapped payload should parse");
+
+        assert_eq!(records.len(), 1);
+        assert_eq!(
+            parse_optional_string_field(records[0].slug.as_ref()).as_deref(),
+            Some("wrapped-market")
+        );
+    }
+
+    #[test]
+    fn should_switch_candidate_respects_improvement_threshold() {
+        let active = ActiveMarketSelection {
+            market_ids: vec!["id-a".to_string(), "id-b".to_string()],
+            market_slug: Some("active".to_string()),
+            edge_bps: Some(-9),
+            implied_cost: Some(Decimal::new(1001, 3)),
+        };
+        let better = ComplementScanCandidate {
+            slug: "next".to_string(),
+            question: "next".to_string(),
+            volume_24h: 1000.0,
+            token_leg_a: "id-c".to_string(),
+            token_leg_b: "id-d".to_string(),
+            ask_leg_a: Decimal::new(5, 2),
+            ask_leg_b: Decimal::new(94, 2),
+            implied_cost: Decimal::new(99, 2),
+            edge_bps: 100,
+        };
+        let slightly_better = ComplementScanCandidate {
+            edge_bps: -8,
+            ..better.clone()
+        };
+
+        assert!(should_switch_candidate(&active, &better, 2));
+        assert!(!should_switch_candidate(&active, &slightly_better, 2));
     }
 
     #[tokio::test]

@@ -57,6 +57,13 @@ MVP 以结构化日志为核心，指标为最小集合。
 - `process_heartbeat`
 - `process_terminating`
 
+当 `market-select-mode=auto` 时，MUST 额外输出以下候选池事件：
+- `candidate_pool_bootstrap`
+- `candidate_pool_updated`
+- `candidate_pool_switch_triggered`
+- `candidate_pool_switch_applied`
+- `candidate_pool_scan_failed`
+
 ## 5. Minimal Metrics (MVP)
 | Metric | Type | Description |
 | --- | --- | --- |

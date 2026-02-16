@@ -34,6 +34,7 @@ MVP 关注稳定性和可回归，不以性能压测为主。
 - book-driven execution 回放确定性：同输入两次运行输出一致的执行状态序列与执行事件 ID。
 - 外置交易行为观测脚本 smoke：`verify-trade-activity-report.sh` 校验文本/JSON 报告关键字段。
 - 运行模式行为校验：`low-latency` 仅持久化终态执行事件，`debug-replay` 持久化全链路事件。
+- 候选池自动模式校验：`market-select-mode=auto` 在无手工 market id 输入时可完成 bootstrap，并在阈值满足时执行 market pair 切换。
 - 数据完整性门禁：消息形态必填字段缺失应被拒绝（`missing_*`），未知形态应拒绝（`unknown_message_shape`）。
 - 数据完整性阈值：连续错误阈值与错误率阈值触发逻辑需要单元测试覆盖。
 - 套利策略校验：`complement_arb_v1` 需覆盖“成对 legs 就绪才发机会”“阈值抑制 no-op”“双腿配置缺失报错”。

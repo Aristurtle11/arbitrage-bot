@@ -33,12 +33,23 @@ log_level = "info"
 
 [market]
 source = "mock"                   # mock | polymarket
+select_mode = "manual"            # manual | auto
 websocket_url = "wss://example/ws"
 rest_base_url = "https://example/api"
 subscribe_market_ids = ["market-1"]  # polymarket 时填 token ids
 rest_snapshot_interval_ms = 15000
 ws_reconnect_min_ms = 500
 ws_reconnect_max_ms = 30000
+
+[scan]
+market_limit = 500
+top_volume = 120
+max_workers = 16
+interval_ms = 15000
+min_edge_bps = -20
+candidate_pool_size = 20
+switch_min_improvement_bps = 2
+request_timeout_ms = 3000
 
 [strategy]
 enabled = ["book_edge_v1"]         # book_edge_v1 | complement_arb_v1 | placeholder_v1(alias)
@@ -85,9 +96,18 @@ data_integrity_alert_consecutive = 3
 | `ARB_STORAGE_PATH` | `storage.path` | NO | YES |
 
 当前 `app` 运行时以 CLI 参数生效，关键映射如下：
+- `--market-select-mode` -> `market.select_mode`
 - `--data-integrity-alert-rate` -> `observability.data_integrity_alert_rate`
 - `--data-integrity-alert-min-samples` -> `observability.data_integrity_alert_min_samples`
 - `--data-integrity-alert-consecutive` -> `observability.data_integrity_alert_consecutive`
+- `--scan-market-limit` -> `scan.market_limit`
+- `--scan-top-volume` -> `scan.top_volume`
+- `--scan-max-workers` -> `scan.max_workers`
+- `--scan-interval-ms` -> `scan.interval_ms`
+- `--scan-min-edge-bps` -> `scan.min_edge_bps`
+- `--scan-candidate-pool-size` -> `scan.candidate_pool_size`
+- `--scan-switch-min-improvement-bps` -> `scan.switch_min_improvement_bps`
+- `--scan-request-timeout-ms` -> `scan.request_timeout_ms`
 
 ## 5. Validation Rules
 - V1: `runtime.mode` 在 MVP MUST 等于 `paper`。
@@ -108,6 +128,9 @@ data_integrity_alert_consecutive = 3
 - V16: `observability.data_integrity_alert_min_samples > 0`。
 - V17: `observability.data_integrity_alert_consecutive >= 1`。
 - V18: 当 `strategy.enabled` 包含 `complement_arb_v1` 时，`market.subscribe_market_ids` MUST 至少包含 2 个市场 ID（成对市场）。
+- V19: `market.select_mode` MUST 在 `manual|auto` 中。
+- V20: `market.select_mode=auto` MUST 仅在 `market.source=polymarket` 下启用，且不接受手工 `subscribe_market_ids/market_slug` 输入。
+- V21: `scan.market_limit/top_volume/max_workers/interval_ms/candidate_pool_size/request_timeout_ms` MUST `> 0`。
 
 ## 6. Secret Policy
 - MVP SHOULD 不引入真实交易密钥。

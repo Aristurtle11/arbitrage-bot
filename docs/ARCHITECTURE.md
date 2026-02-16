@@ -54,6 +54,17 @@ MVP 的重点是可追踪、可测试、可扩展，不是策略收益最大化�
                                       |
                                       v
                                Replay / Inspection
+
+                +---------------------------------------+
+                | Candidate Pool Scanner (Auto Mode)    |
+                | Gamma markets + CLOB /book concurrent |
+                +---------------------------------------+
+                                   |
+                                   v
+                     Active Market Pair Selection/Switch
+                                   |
+                                   v
+                             Ingestion Adapter
 ```
 
 ## 4. Module Boundaries
@@ -63,6 +74,7 @@ MVP 的重点是可追踪、可测试、可扩展，不是策略收益最大化�
 | MergeCoordinator | 执行补洞、去重、重排与窗口关闭 | RawMarketMessage | OrderedRawMessage |
 | Normalizer | 统一不同来源消息格式 | OrderedRawMessage | `MarketEvent` |
 | MarketState Store | 聚合快照与增量消息，维护最新盘口状态 | `MarketEvent` | Hydrated `MarketEvent` |
+| Candidate Pool Scanner | 在 auto 模式并发扫描活跃市场，维护候选 pair 排序与切换建议 | Gamma market list + CLOB `/book` | `ActiveMarketSelection` update |
 | Strategy Engine | 运行策略接口并生成机会事件（`book_edge_v1` / `complement_arb_v1`） | Hydrated `MarketEvent` | `OpportunityEvent` |
 | Risk Guard | 执行前风险裁决（单笔上限、总敞口、冷却、熔断；bundle 场景含 leg-level + bundle-level 校验） | `OpportunityEvent` + runtime risk config | allow/reject decision + reason code |
 | Paper Execution Engine | 基于盘口输入的模拟订单状态机（含 partial/timeout/cancel；支持 `signal.bundle_legs` 多腿 bundle） | `OpportunityEvent` | `ExecutionEvent` |
@@ -76,6 +88,9 @@ MVP 的重点是可追踪、可测试、可扩展，不是策略收益最大化�
 - 运行模式分层：
   - `low-latency`（默认）：仅保留终态执行事件持久化，降低热路径 I/O。
   - `debug-replay`：保留 market/opportunity/execution 全链路事件，支持完整回放与定位。
+- 市场选择分层：
+  - `manual`（默认）：使用 `--market-ids` 或 `--market-slug` 固定订阅。
+  - `auto`：在 app 内启用候选池扫描循环（bounded workers）并根据 edge improvement 动态切换 active pair。
 - 当前套利策略基线：`complement_arb_v1` 可在成对市场上识别 implied cost 互补机会；执行层已支持多腿 paper bundle 执行并输出 bundle 终态事件。
 
 ## 6. Failure Flow (MVP)
@@ -83,6 +98,7 @@ MVP 的重点是可追踪、可测试、可扩展，不是策略收益最大化�
 - REST 超时: 按可重试策略重试；超过阈值后标记降级运行。
 - 数据异常: 丢弃非法事件并记录 `data_integrity_error`。
 - 数据异常升级: 当 1 分钟完整性错误率或连续错误数超过阈值时，MUST 触发 `data_integrity_alert_threshold_exceeded`，并可进入 `degraded_mode`。
+- 候选池扫描异常: Gamma/CLOB 扫描请求失败时 MUST 重试并记录 `candidate_pool_scan_failed`；若仍失败，MUST 保持当前 active pair 继续运行主链路。
 - 风控拒单: 触发 `risk_order_rejected` 并落盘 `ExecutionEvent(status=rejected,error_code=RISK_*)`。
 - 存储异常: 触发 `execution_persist_failed`，根据级别选择重试或中止。
 

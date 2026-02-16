@@ -19,7 +19,7 @@ anyhow = "1.0"
 async-trait = "0.1"
 futures-util = "0.3"
 num-traits = "0.2"
-reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls"] }
+reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls", "gzip", "brotli", "deflate"] }
 rust_decimal = { version = "1.36", features = ["serde"] }
 serde = { version = "1.0", features = ["derive"] }
 serde_json = "1.0"
