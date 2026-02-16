@@ -1,7 +1,7 @@
 meta:
   project_name: Arbitrage Bot
   version: "0.1"
-  updated_at: "2026-02-15"
+  updated_at: "2026-02-16"
   source_of_truth: "docs/PROJECT_CHARTER.md"
 
 process_stages:
@@ -43,7 +43,7 @@ process_stages:
 
   - id: PS-4
     name: Strategy-to-Execution Readiness
-    status: in_progress
+    status: done
     objective: 从占位策略过渡到可交易闭环（真实机会检测、最小风控、贴近真实执行、外置交易行为观测）。
     items: [AB-015, AB-016, AB-017, AB-018]
     stage_exit_criteria:
@@ -280,7 +280,7 @@ items:
   - id: AB-017
     title: Upgrade paper execution to book-driven simulation
     priority: P0
-    status: todo
+    status: done
     type: feature
     dependencies: [AB-016]
     scope:
@@ -298,7 +298,7 @@ items:
   - id: AB-018
     title: Externalize trade activity observability baseline
     priority: P1
-    status: todo
+    status: done
     type: reliability
     dependencies: [AB-017]
     scope:

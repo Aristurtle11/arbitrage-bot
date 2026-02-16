@@ -4,7 +4,7 @@
 - version: 0.2
 - status: draft
 - owner: dzc
-- updated_at: 2026-02-15
+- updated_at: 2026-02-16
 - source_of_truth: `docs/PROJECT_CHARTER.md`
 
 ## 1. Goal
@@ -65,7 +65,7 @@ MVP 的重点是可追踪、可测试、可扩展，不是策略收益最大化�
 | MarketState Store | 聚合快照与增量消息，维护最新盘口状态 | `MarketEvent` | Hydrated `MarketEvent` |
 | Strategy Engine | 运行策略接口并生成机会事件 | Hydrated `MarketEvent` | `OpportunityEvent` |
 | Risk Guard | 执行前风险裁决（单笔上限、总敞口、冷却、熔断） | `OpportunityEvent` + runtime risk config | allow/reject decision + reason code |
-| Paper Execution Engine | 模拟订单与成交状态机 | `OpportunityEvent` | `ExecutionEvent` |
+| Paper Execution Engine | 基于盘口输入的模拟订单状态机（含 partial/timeout/cancel） | `OpportunityEvent` | `ExecutionEvent` |
 | Event Store | 持久化事件与回放索引 | Domain events | Query / replay stream |
 | Observability Layer | 输出日志与最小指标 | Runtime signals | Logs / metrics |
 
@@ -73,6 +73,9 @@ MVP 的重点是可追踪、可测试、可扩展，不是策略收益最大化�
 - MVP 采用单进程、多任务 async 模型（Tokio）。
 - 模块间通信默认使用 bounded channel，防止无限堆积。
 - 通道满时 MUST 记录 backpressure 事件，并执行降级策略（见 `docs/ERROR_POLICY.md`）。
+- 运行模式分层：
+  - `low-latency`（默认）：仅保留终态执行事件持久化，降低热路径 I/O。
+  - `debug-replay`：保留 market/opportunity/execution 全链路事件，支持完整回放与定位。
 
 ## 6. Failure Flow (MVP)
 - WS 断线: 进入 reconnect backoff；恢复后触发 REST 补全窗口。

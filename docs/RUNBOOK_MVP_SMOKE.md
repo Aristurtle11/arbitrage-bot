@@ -12,6 +12,9 @@
 scripts/verify-mvp-smoke.sh
 ```
 
+说明：
+- 该脚本会以 `--run-mode debug-replay` 启动应用，确保机会/订单生命周期日志和全链路事件可用于 smoke 校验。
+
 可选参数示例：
 ```bash
 scripts/verify-mvp-smoke.sh \

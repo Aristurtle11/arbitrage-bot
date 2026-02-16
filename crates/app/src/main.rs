@@ -14,7 +14,7 @@ use adapters_storage::JsonlEventStore;
 use anyhow::{anyhow, Result};
 use domain::{
     DataIntegrityKind, EventNormalizer, EventStore, ExecutionContext, ExecutionEngine,
-    NormalizeContext, ReplayQuery, StoredEvent, Strategy, StrategyContext,
+    NormalizeContext, StoredEvent, Strategy, StrategyContext,
 };
 use engine_execution::PaperExecutionEngine;
 use engine_strategy::{MarketStateStore, StrategyEngine};
@@ -48,8 +48,43 @@ impl MarketSource {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum RunMode {
+    LowLatency,
+    DebugReplay,
+}
+
+impl RunMode {
+    fn parse(raw: &str) -> Result<Self> {
+        match raw {
+            "low-latency" => Ok(Self::LowLatency),
+            "debug-replay" => Ok(Self::DebugReplay),
+            _ => Err(anyhow!("invalid --run-mode value: {raw}")),
+        }
+    }
+
+    fn persist_full_events(self) -> bool {
+        matches!(self, Self::DebugReplay)
+    }
+
+    fn persist_execution_event(self, status: &domain::ExecutionStatus) -> bool {
+        if self.persist_full_events() {
+            return true;
+        }
+
+        matches!(
+            status,
+            domain::ExecutionStatus::Filled
+                | domain::ExecutionStatus::Cancelled
+                | domain::ExecutionStatus::Rejected
+                | domain::ExecutionStatus::Expired
+        )
+    }
+}
+
 #[derive(Debug, Clone)]
 struct AppConfig {
+    run_mode: RunMode,
     source: MarketSource,
     market_ids: Vec<String>,
     strategies: Vec<String>,
@@ -74,6 +109,7 @@ struct AppConfig {
 impl Default for AppConfig {
     fn default() -> Self {
         Self {
+            run_mode: RunMode::LowLatency,
             source: MarketSource::Mock,
             market_ids: vec!["market-1".to_string()],
             strategies: vec!["book_edge_v1".to_string()],
@@ -121,6 +157,7 @@ struct RunStats {
     market_events: usize,
     opportunities: usize,
     execution_events: usize,
+    persisted_events: usize,
     risk_rejections: usize,
     data_integrity_errors: usize,
     data_integrity_schema_errors: usize,
@@ -369,6 +406,12 @@ fn parse_args() -> Result<AppConfig> {
 
     while let Some(arg) = args.next() {
         match arg.as_str() {
+            "--run-mode" => {
+                let value = args
+                    .next()
+                    .ok_or_else(|| anyhow!("--run-mode requires a value"))?;
+                cfg.run_mode = RunMode::parse(&value)?;
+            }
             "--source" => {
                 let value = args
                     .next()
@@ -534,6 +577,8 @@ fn print_help() {
     println!(
         "Usage: cargo run -p app -- [options]\n\n\
          Options:\n\
+           --run-mode <low-latency|debug-replay>\n\
+                                         Runtime profile (default: low-latency)\n\
            --source <mock|polymarket>    Data source (default: mock)\n\
            --market-ids <id1,id2>        Subscribed token/market ids\n\
            --strategies <s1,s2>          Enabled strategy plugins (default: book_edge_v1)\n\
@@ -612,6 +657,16 @@ fn build_runtime(run_id: &str, cfg: &AppConfig) -> IngestionRuntime {
 async fn main() -> Result<()> {
     let _guard = init_tracing();
     let mut cfg = parse_args()?;
+    let persist_full_events = cfg.run_mode.persist_full_events();
+    let business_logs_enabled = cfg.emit_business_logs && persist_full_events;
+
+    if cfg.emit_business_logs && !business_logs_enabled {
+        warn!(
+            requested_emit_business_logs = cfg.emit_business_logs,
+            run_mode = ?cfg.run_mode,
+            "emit_business_logs ignored in low-latency mode; use --run-mode debug-replay to enable"
+        );
+    }
 
     if matches!(cfg.source, MarketSource::Polymarket) {
         if let Some(slug) = cfg.market_slug.clone() {
@@ -631,6 +686,7 @@ async fn main() -> Result<()> {
 
     info!(
         run_id = %run_id,
+        run_mode = ?cfg.run_mode,
         source = ?cfg.source,
         market_slug = ?cfg.market_slug,
         market_ids = ?cfg.market_ids,
@@ -638,7 +694,8 @@ async fn main() -> Result<()> {
         max_events = cfg.max_events,
         event_delay_ms = cfg.event_delay_ms,
         heartbeat_interval_ms = cfg.heartbeat_interval_ms,
-        emit_business_logs = cfg.emit_business_logs,
+        emit_business_logs = business_logs_enabled,
+        persist_full_events,
         simulate_disconnect_every = cfg.simulate_disconnect_every,
         min_edge_bps = cfg.min_edge_bps,
         order_size = %cfg.order_size,
@@ -718,9 +775,12 @@ async fn main() -> Result<()> {
         for market_event in market_events {
             stats.market_events += 1;
             health.record_market_event(domain::now_ms());
-            store
-                .append(&StoredEvent::from_market(&run_id, &market_event))
-                .await?;
+            if persist_full_events {
+                store
+                    .append(&StoredEvent::from_market(&run_id, &market_event))
+                    .await?;
+                stats.persisted_events += 1;
+            }
 
             let strategy_event = market_state.apply_event(&market_event);
             debug!(
@@ -736,7 +796,7 @@ async fn main() -> Result<()> {
             let opportunities = strategy.on_market_event(&strategy_event, &strategy_ctx)?;
             for opp in opportunities {
                 stats.opportunities += 1;
-                if cfg.emit_business_logs {
+                if business_logs_enabled {
                     info!(
                         event_name = "opportunity_emitted",
                         opportunity_id = %opp.opportunity_id,
@@ -746,9 +806,12 @@ async fn main() -> Result<()> {
                     );
                 }
 
-                store
-                    .append(&StoredEvent::from_opportunity(&run_id, &opp))
-                    .await?;
+                if persist_full_events {
+                    store
+                        .append(&StoredEvent::from_opportunity(&run_id, &opp))
+                        .await?;
+                    stats.persisted_events += 1;
+                }
 
                 let risk_check_ts = domain::now_ms();
                 let risk_decision =
@@ -789,7 +852,7 @@ async fn main() -> Result<()> {
                 risk_guard.on_execution_outcome(&executions);
                 for exec in executions {
                     stats.execution_events += 1;
-                    if cfg.emit_business_logs {
+                    if business_logs_enabled {
                         if matches!(exec.status, domain::ExecutionStatus::Accepted) {
                             info!(
                                 event_name = "paper_order_submitted",
@@ -810,9 +873,12 @@ async fn main() -> Result<()> {
                         }
                     }
 
-                    store
-                        .append(&StoredEvent::from_execution(&run_id, &exec))
-                        .await?;
+                    if cfg.run_mode.persist_execution_event(&exec.status) {
+                        store
+                            .append(&StoredEvent::from_execution(&run_id, &exec))
+                            .await?;
+                        stats.persisted_events += 1;
+                    }
                 }
             }
         }
@@ -835,16 +901,11 @@ async fn main() -> Result<()> {
     execution.shutdown(2_000).await?;
     store.flush(5_000).await?;
 
-    let replay = store
-        .load_range(ReplayQuery {
-            run_id: run_id.clone(),
-            start_ts_ms: None,
-            end_ts_ms: None,
-        })
-        .await?;
+    let persisted_events = stats.persisted_events;
 
     info!(
         run_id = %run_id,
+        run_mode = ?cfg.run_mode,
         raw_messages = stats.raw_messages,
         market_events = stats.market_events,
         opportunities = stats.opportunities,
@@ -856,13 +917,14 @@ async fn main() -> Result<()> {
         risk_total_exposure = %risk_guard.total_exposure(),
         risk_consecutive_rejections = risk_guard.consecutive_rejections(),
         degraded_mode = health.degraded,
-        persisted_events = replay.len(),
+        persisted_events,
         event_name = "process_terminating",
         "process_terminating"
     );
 
     println!(
-        "Run finished. run_id={run_id} raw={} market={} opp={} exec={} risk_reject={} exposure={} data_integrity={} persisted={} output={}",
+        "Run finished. run_id={run_id} mode={:?} raw={} market={} opp={} exec={} risk_reject={} exposure={} data_integrity={} persisted={} output={}",
+        cfg.run_mode,
         stats.raw_messages,
         stats.market_events,
         stats.opportunities,
@@ -870,7 +932,7 @@ async fn main() -> Result<()> {
         stats.risk_rejections,
         risk_guard.total_exposure(),
         stats.data_integrity_errors,
-        replay.len(),
+        persisted_events,
         cfg.output_path
     );
 
@@ -881,6 +943,26 @@ async fn main() -> Result<()> {
 mod tests {
     use super::*;
     use domain::{DataSource, EventType, ExecutionStatus, MarketEvent, ReplayQuery};
+
+    #[test]
+    fn low_latency_persists_terminal_execution_only() {
+        assert!(!RunMode::LowLatency.persist_execution_event(&ExecutionStatus::Accepted));
+        assert!(!RunMode::LowLatency.persist_execution_event(&ExecutionStatus::PartialFill));
+        assert!(RunMode::LowLatency.persist_execution_event(&ExecutionStatus::Filled));
+        assert!(RunMode::LowLatency.persist_execution_event(&ExecutionStatus::Cancelled));
+        assert!(RunMode::LowLatency.persist_execution_event(&ExecutionStatus::Rejected));
+        assert!(RunMode::LowLatency.persist_execution_event(&ExecutionStatus::Expired));
+    }
+
+    #[test]
+    fn debug_replay_persists_all_execution_events() {
+        assert!(RunMode::DebugReplay.persist_execution_event(&ExecutionStatus::Accepted));
+        assert!(RunMode::DebugReplay.persist_execution_event(&ExecutionStatus::PartialFill));
+        assert!(RunMode::DebugReplay.persist_execution_event(&ExecutionStatus::Filled));
+        assert!(RunMode::DebugReplay.persist_execution_event(&ExecutionStatus::Cancelled));
+        assert!(RunMode::DebugReplay.persist_execution_event(&ExecutionStatus::Rejected));
+        assert!(RunMode::DebugReplay.persist_execution_event(&ExecutionStatus::Expired));
+    }
 
     #[test]
     fn resolve_market_from_records_extracts_token_ids() {
@@ -1166,5 +1248,122 @@ mod tests {
         );
 
         let _ = tokio::fs::remove_file(&output_path).await;
+    }
+
+    #[tokio::test]
+    async fn execution_replay_is_deterministic_for_same_market_input() {
+        async fn run_once(
+            run_id: String,
+            output_path: &std::path::Path,
+        ) -> Vec<domain::ExecutionEvent> {
+            let store = JsonlEventStore::new(output_path)
+                .await
+                .expect("store should be created");
+            let mut state_store = MarketStateStore::new();
+            let mut strategy =
+                StrategyEngine::from_builtin_ids(&["book_edge_v1".to_string()], 1, 0)
+                    .expect("strategy engine should be created");
+            let mut execution = PaperExecutionEngine::new(0, Decimal::new(10, 0));
+
+            let market_event = MarketEvent {
+                event_id: "deterministic-market-1".to_string(),
+                run_id: run_id.clone(),
+                source: DataSource::Ws,
+                market_id: "market-1".to_string(),
+                outcome_id: Some("yes".to_string()),
+                best_bid: Some(Decimal::new(50, 2)),
+                best_ask: Some(Decimal::new(55, 2)),
+                last_trade: Some(Decimal::new(52, 2)),
+                bid_size: Some(Decimal::new(20, 0)),
+                ask_size: Some(Decimal::new(10, 0)),
+                book_bids: vec![],
+                book_asks: vec![],
+                source_seq: Some(1),
+                recovery_applied: false,
+                ts_event_ms: domain::now_ms(),
+                ts_ingest_ms: domain::now_ms(),
+            };
+
+            store
+                .append(&StoredEvent::from_market(&run_id, &market_event))
+                .await
+                .expect("market event should be persisted");
+
+            let hydrated = state_store.apply_event(&market_event);
+            let opportunities = strategy
+                .on_market_event(
+                    &hydrated,
+                    &StrategyContext {
+                        run_id: run_id.clone(),
+                    },
+                )
+                .expect("strategy should emit opportunities");
+            assert_eq!(opportunities.len(), 1);
+
+            let opp = opportunities[0].clone();
+            store
+                .append(&StoredEvent::from_opportunity(&run_id, &opp))
+                .await
+                .expect("opportunity should be persisted");
+
+            let executions = execution
+                .on_opportunity(
+                    &opp,
+                    &ExecutionContext {
+                        run_id: run_id.clone(),
+                    },
+                )
+                .await
+                .expect("execution should run");
+            for exec in &executions {
+                store
+                    .append(&StoredEvent::from_execution(&run_id, exec))
+                    .await
+                    .expect("execution event should be persisted");
+            }
+
+            store.flush(1_000).await.expect("flush should pass");
+            let replay = store
+                .load_range(ReplayQuery {
+                    run_id: run_id.clone(),
+                    start_ts_ms: None,
+                    end_ts_ms: None,
+                })
+                .await
+                .expect("replay should load");
+
+            replay
+                .iter()
+                .filter(|event| matches!(event.event_type, EventType::Execution))
+                .map(|event| {
+                    serde_json::from_value(event.payload.clone())
+                        .expect("execution payload should deserialize")
+                })
+                .collect()
+        }
+
+        let run_id_a = format!("run-{}", Uuid::new_v4());
+        let run_id_b = format!("run-{}", Uuid::new_v4());
+
+        let mut path_a = std::env::temp_dir();
+        path_a.push(format!("ab017_replay_a_{run_id_a}.jsonl"));
+        let mut path_b = std::env::temp_dir();
+        path_b.push(format!("ab017_replay_b_{run_id_b}.jsonl"));
+
+        let first = run_once(run_id_a.clone(), &path_a).await;
+        let second = run_once(run_id_b.clone(), &path_b).await;
+
+        assert_eq!(first.len(), second.len());
+        for (a, b) in first.iter().zip(second.iter()) {
+            assert_eq!(a.execution_event_id, b.execution_event_id);
+            assert_eq!(a.order_id, b.order_id);
+            assert_eq!(a.status, b.status);
+            assert_eq!(a.filled_size, b.filled_size);
+            assert_eq!(a.error_code, b.error_code);
+            assert_eq!(a.order_size, b.order_size);
+        }
+
+        let _ = tokio::fs::remove_file(path_a).await;
+        let _ = tokio::fs::remove_file(path_b).await;
     }
 }

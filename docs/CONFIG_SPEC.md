@@ -4,7 +4,7 @@
 - version: 0.2
 - status: draft
 - owner: dzc
-- updated_at: 2026-02-15
+- updated_at: 2026-02-16
 - source_of_truth: `docs/PROJECT_CHARTER.md`
 
 ## 1. Goal
@@ -27,6 +27,7 @@ MVP 阶段优先支持 `TOML + ENV override`。
 ```toml
 [runtime]
 mode = "paper"                    # MUST be "paper" in MVP
+run_mode = "low-latency"          # low-latency | debug-replay
 run_id = "auto"
 log_level = "info"
 
@@ -68,6 +69,7 @@ heartbeat_interval_ms = 5000
 | --- | --- | --- | --- |
 | `ARB_MARKET_SOURCE` | `market.source` | NO | YES (has default) |
 | `ARB_RUNTIME_MODE` | `runtime.mode` | NO | YES (has default) |
+| `ARB_RUN_MODE` | `runtime.run_mode` | NO | YES (has default) |
 | `ARB_MARKET_WS_URL` | `market.websocket_url` | NO | YES |
 | `ARB_MARKET_REST_URL` | `market.rest_base_url` | NO | YES |
 | `ARB_MARKET_IDS` | `market.subscribe_market_ids` | NO | YES |
@@ -81,17 +83,19 @@ heartbeat_interval_ms = 5000
 
 ## 5. Validation Rules
 - V1: `runtime.mode` 在 MVP MUST 等于 `paper`。
-- V2: `market.subscribe_market_ids` MUST 非空。
-- V3: `ws_reconnect_min_ms <= ws_reconnect_max_ms`。
-- V4: `execution.paper.order_size > 0`。
-- V5: `execution.paper.fee_bps >= 0`。
-- V6: `storage.path` 父目录不存在时 SHOULD 自动创建。
-- V7: Final config 生成后 MUST 输出一次有效配置摘要（脱敏）。
-- V8: `market.source=polymarket` 时 `subscribe_market_ids` MUST 使用真实 token ids，禁止占位值。
-- V9: `risk.max_order_size > 0`。
-- V10: `risk.max_total_exposure > 0`。
-- V11: `risk.cooldown_ms >= 0`。
-- V12: `risk.circuit_breaker_rejections >= 1`。
+- V2: `runtime.run_mode` MUST 在 `low-latency|debug-replay` 中。
+- V3: `market.subscribe_market_ids` MUST 非空。
+- V4: `ws_reconnect_min_ms <= ws_reconnect_max_ms`。
+- V5: `execution.paper.order_size > 0`。
+- V6: `execution.paper.fee_bps >= 0`。
+- V7: `storage.path` 父目录不存在时 SHOULD 自动创建。
+- V8: Final config 生成后 MUST 输出一次有效配置摘要（脱敏）。
+- V9: `market.source=polymarket` 时 `subscribe_market_ids` MUST 使用真实 token ids，禁止占位值。
+- V10: `risk.max_order_size > 0`。
+- V11: `risk.max_total_exposure > 0`。
+- V12: `risk.cooldown_ms >= 0`。
+- V13: `risk.circuit_breaker_rejections >= 1`。
+- V14: `low-latency` 模式 SHOULD 仅持久化终态执行事件；`debug-replay` 模式 SHOULD 持久化全链路事件用于回放。
 
 ## 6. Secret Policy
 - MVP SHOULD 不引入真实交易密钥。

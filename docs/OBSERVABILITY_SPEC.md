@@ -4,7 +4,7 @@
 - version: 0.2
 - status: draft
 - owner: dzc
-- updated_at: 2026-02-15
+- updated_at: 2026-02-16
 - source_of_truth: `docs/ERROR_POLICY.md`
 
 ## 1. Goal
@@ -14,6 +14,9 @@ MVP 以结构化日志为核心，指标为最小集合。
 ## 2. Log Format
 - MUST 使用 JSON lines。
 - 运行默认日志级别 SHOULD 为 `warn`（低噪音）；高频业务日志仅在显式调试/观测模式开启。
+- 运行模式建议：
+  - `low-latency`：仅保留低频控制面日志（启动/终止/风控告警/心跳）。
+  - `debug-replay`：允许高频业务日志与全链路回放事件输出。
 - 每条日志 MUST 包含以下通用字段：
   - `ts_ms`
   - `level`
@@ -79,6 +82,9 @@ MVP 以结构化日志为核心，指标为最小集合。
 ## 8. Business Observability (Externalized)
 - 交易行为观测 SHOULD 基于 `EventStore` 持久化事件，而不是依赖持续控制台日志。
 - MVP 推荐脚本：`scripts/report-trade-activity.sh`，用于输出执行状态分布、错误码分布与 PnL 估算摘要。
+- 报告脚本 SHOULD 支持结构化输出（`--json-output`），以便 AI/CI 程序化消费。
+- MUST 提供脚本级 smoke 校验命令：`scripts/verify-trade-activity-report.sh`。
+- 在 `low-latency` 模式下，观测 SHOULD 以终态执行事件为主；在 `debug-replay` 模式下可使用全链路事件做深度回放分析。
 
 ## 9. Replay Support
 - 事件存储 MUST 可按 `run_id + ts range` 查询。

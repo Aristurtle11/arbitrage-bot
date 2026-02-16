@@ -31,13 +31,23 @@ chmod +x scripts/*.sh
 ./scripts/doc-audit.sh
 
 # 4) 运行最小端到端流程（mock -> strategy -> paper execution -> storage）
-cargo run -p app -- --max-events 20 --event-delay-ms 20 --min-edge-bps 5 --strategies book_edge_v1 --output data/events.jsonl
+cargo run -p app -- \
+  --run-mode low-latency \
+  --max-events 20 \
+  --event-delay-ms 20 \
+  --min-edge-bps 5 \
+  --strategies book_edge_v1 \
+  --output data/events.jsonl
 
 # 5) 打开 debug 日志（可选，排障用）
-RUST_LOG=debug cargo run -p app -- --max-events 10 --event-delay-ms 10
+RUST_LOG=debug cargo run -p app -- \
+  --run-mode debug-replay \
+  --max-events 10 \
+  --event-delay-ms 10
 
 # 5.1) 仅在需要时打开高频业务日志（机会/订单生命周期）
 RUST_LOG=info cargo run -p app -- \
+  --run-mode debug-replay \
   --emit-business-logs \
   --max-events 20 \
   --event-delay-ms 20
@@ -101,7 +111,15 @@ scripts/verify-mvp-smoke.sh
 # 15) 基于事件文件输出交易行为摘要（不依赖控制台日志）
 scripts/report-trade-activity.sh --input data/smoke_events.jsonl
 
-# 16) 手动执行 App 边界守卫检查
+# 16) 输出可供 AI/CI 消费的 JSON 报告
+scripts/report-trade-activity.sh \
+  --input data/smoke_events.jsonl \
+  --json-output data/verify/trade_activity_report.json
+
+# 17) 一键校验交易行为报告脚本（样例文件 + 文本/JSON 校验）
+scripts/verify-trade-activity-report.sh
+
+# 18) 手动执行 App 边界守卫检查
 scripts/check-app-boundary.sh
 ```
 
@@ -112,10 +130,11 @@ scripts/check-app-boundary.sh
 - Real endpoint adapter: Polymarket public WS + REST fallback
 - Slug helper: `--market-slug` 可自动解析 market 的全部 outcome token ids
 - Strategy plugins: `--strategies` 可按 ID 启用策略（当前内置 `book_edge_v1`，并兼容 `placeholder_v1` 作为别名）
+- Runtime profile: `--run-mode low-latency|debug-replay`（默认 `low-latency`；调试/回放时用 `debug-replay`）
 - Risk guard (AB-016): 执行前强制校验 `--risk-max-order-size`、`--risk-max-total-exposure`、`--risk-cooldown-ms`、`--risk-circuit-breaker-rejections`，拒绝时写入 `RISK_*` 错误码
-- Paper execution: 产出 `accepted` + 终态（`partial_fill/filled/cancelled/rejected`）执行事件，便于回放重建时间线
+- Paper execution: 采用 book-driven 模拟，基于 `OpportunityEvent.inputs` 产出 `accepted -> partial_fill -> (filled/cancelled/expired)` 等确定性执行时间线
 - Data gate: `verify-data-gate.sh` 可一键执行 AB-013 核心校验
 - Observability baseline: 支持 `process_heartbeat`、`degraded_mode_entered/exited`、`process_terminating` 结构化事件
 - Smoke check: `verify-mvp-smoke.sh` 可快速验证 AB-005 运行健康信号
-- Runtime logging policy: 默认低噪音（`warn`）；高频业务日志需显式 `--emit-business-logs`
-- Trade observability: 推荐从 `EventStore(JSONL)` 使用 `report-trade-activity.sh` 做外置统计
+- Runtime logging policy: 默认低噪音（`warn`）；高频业务日志需在 `--run-mode debug-replay` 下显式 `--emit-business-logs`
+- Trade observability: 推荐从 `EventStore(JSONL)` 使用 `report-trade-activity.sh` 做外置统计，并用 `--json-output` 生成结构化报告

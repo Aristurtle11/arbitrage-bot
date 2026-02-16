@@ -96,6 +96,7 @@ rm -f "$OUTPUT_PATH" "$LOG_PATH"
 
 echo "[smoke] running app pipeline..."
 RUST_LOG="$RUST_LOG_LEVEL" cargo run -p app -- \
+  --run-mode debug-replay \
   --source mock \
   --max-events "$MAX_EVENTS" \
   --event-delay-ms "$EVENT_DELAY_MS" \

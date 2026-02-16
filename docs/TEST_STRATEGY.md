@@ -4,7 +4,7 @@
 - version: 0.2
 - status: draft
 - owner: dzc
-- updated_at: 2026-02-15
+- updated_at: 2026-02-16
 - source_of_truth: `docs/PROJECT_CHARTER.md`
 
 ## 1. Goal
@@ -31,6 +31,9 @@ MVP 关注稳定性和可回归，不以性能压测为主。
 - `MarketEvent -> OpportunityEvent` 协作路径。
 - `OpportunityEvent -> RiskGuard -> ExecutionEvent` pass/reject 双分支协作路径。
 - `OpportunityEvent -> ExecutionEvent -> EventStore` 协作路径。
+- book-driven execution 回放确定性：同输入两次运行输出一致的执行状态序列与执行事件 ID。
+- 外置交易行为观测脚本 smoke：`verify-trade-activity-report.sh` 校验文本/JSON 报告关键字段。
+- 运行模式行为校验：`low-latency` 仅持久化终态执行事件，`debug-replay` 持久化全链路事件。
 - 幂等写入与重复消息处理路径。
 - 优雅停机路径：`shutdown -> drain -> flush` 不丢关键事件。
 - MVP 运行 smoke：`scripts/verify-mvp-smoke.sh` 验证 lifecycle/heartbeat/执行事件存在性。
