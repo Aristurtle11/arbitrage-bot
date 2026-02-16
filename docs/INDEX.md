@@ -12,6 +12,7 @@
 - 当前已补充按 `market slug` 自动订阅能力：运行时可解析全部 outcome token ids（`AB-012`）。
 - 当前 process stage 已重排为质量优先：先过数据正确性闸门（`AB-013`），再推进策略与 paper 执行（`AB-003/AB-004`），云端观测基线（`AB-014`）后置到 near-live 阶段。
 - 当前已落地数据正确性闸门基线（`AB-013`）：normalizer 语义校验 + `data_integrity_error` 分类日志 + replay 确定性测试 + 一键校验脚本。
+- 当前已收紧时间语义约束：`ts_event_ms` 必须来自上游 timestamp，缺失/非法将按 `invalid_ts_event_ms` 拒绝并丢弃消息。
 - 当前已落地机会检测框架基线（`AB-003`）：`StrategyEngine` 支持按策略 ID 插拔并聚合输出 `OpportunityEvent`，内置 `placeholder_v1`。
 - 当前已落地策略 v1（`AB-015`）：`book_edge_v1` 基于盘口 bid/ask/size 生成可执行机会字段（entry/target/edge_after_fee/suggested_size/ttl），并兼容 `placeholder_v1` 别名。
 - 当前已落地最小风控基线（`AB-016`）：`RiskGuard` 在执行前执行单笔上限/总敞口/冷却窗口/拒单熔断检查，拒绝时输出 `RISK_*` 机器码并持久化回放。

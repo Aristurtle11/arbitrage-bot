@@ -31,6 +31,7 @@
 - `ts_ingest_ms`: 本系统接收时间。
 - `ts_process_ms`: 模块处理完成时间。
 - 延迟分析 MUST 使用以上三个时间点计算。
+- `ts_event_ms` MUST 直接来自上游消息时间戳；若缺失或非法，消息 MUST 被拒绝（`DataIntegrityError/invalid_ts_event_ms`）。
 
 ## 4. Core Entities
 

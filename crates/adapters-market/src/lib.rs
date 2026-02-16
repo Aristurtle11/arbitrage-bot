@@ -57,16 +57,19 @@ fn parse_levels(value: Option<&Value>) -> Vec<OrderBookLevel> {
 
 fn parse_timestamp_ms(value: Option<&Value>) -> i64 {
     let Some(ts_value) = value else {
-        return now_ms();
+        return 0;
     };
 
     let raw = match ts_value {
         Value::String(s) => s.clone(),
         Value::Number(n) => n.to_string(),
-        _ => return now_ms(),
+        _ => return 0,
     };
 
     if let Ok(ts) = raw.parse::<i64>() {
+        if ts <= 0 {
+            return 0;
+        }
         if ts > 1_000_000_000_000_000 {
             return ts / 1_000_000;
         }
@@ -78,7 +81,7 @@ fn parse_timestamp_ms(value: Option<&Value>) -> i64 {
         }
     }
 
-    now_ms()
+    0
 }
 
 fn sort_bids_desc(mut levels: Vec<OrderBookLevel>) -> Vec<OrderBookLevel> {
@@ -1141,6 +1144,36 @@ mod tests {
         assert_eq!(parsed[0].market_id, "asset-1");
         assert_eq!(parsed[0].book_bids.len(), 1);
         assert_eq!(parsed[0].book_asks.len(), 1);
+    }
+
+    #[test]
+    fn normalizer_rejects_ws_book_without_upstream_timestamp() {
+        let payload = r#"{
+            "event_type": "book",
+            "asset_id": "asset-1",
+            "hash": "0xabc",
+            "bids": [{"price":"0.24","size":"123.45"}],
+            "asks": [{"price":"0.26","size":"345.67"}]
+        }"#;
+
+        let mut subscribed = HashSet::new();
+        subscribed.insert("asset-1".to_string());
+        let parsed = parse_polymarket_ws_messages(payload, "run-1", &subscribed)
+            .expect("parse should succeed");
+        assert_eq!(parsed.len(), 1);
+        assert_eq!(parsed[0].ts_event_ms, 0);
+
+        let normalizer = SimpleEventNormalizer;
+        let err = normalizer
+            .normalize(
+                parsed[0].clone(),
+                &NormalizeContext {
+                    run_id: "run-1".to_string(),
+                },
+            )
+            .expect_err("missing upstream timestamp must be rejected");
+        assert_eq!(err.code(), "invalid_ts_event_ms");
+        assert_eq!(err.kind(), domain::DataIntegrityKind::Schema);
     }
 
     #[test]
