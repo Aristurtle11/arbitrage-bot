@@ -64,6 +64,17 @@ process_stages:
       - Candidate-market scan is available to avoid manual blind market selection
       - App auto mode can bootstrap/switch candidate pairs with bounded concurrent scan workers
 
+  - id: PS-5A
+    name: Post-Paper Strategy Hardening
+    status: pending
+    objective: 在完成 14 天 paper trading 观测后，收敛互补套利策略的正确性与可执行性风险。
+    items: [AB-024]
+    stage_exit_criteria:
+      - 14-day paper report is reviewed before hardening work starts
+      - Complement leg identity and pair integrity are strictly validated
+      - Freshness/latency assumptions are tightened and replay-verified
+      - Paper fill model bias and bundle non-atomicity risk are documented and recalibrated
+
   - id: PS-6
     name: Cloud Ops Readiness
     status: pending
@@ -417,6 +428,29 @@ items:
     dod:
       - cargo test -p app
       - README and docs indexes updated with auto mode usage
+
+  - id: AB-024
+    title: Harden complement arbitrage correctness after 14-day paper run
+    priority: P1
+    status: todo
+    type: reliability
+    dependencies: [AB-023]
+    start_condition: 14-day paper trading baseline run is completed and reviewed
+    scope:
+      - Enforce strict complement-leg identity validation (avoid relying on first-two-token heuristic)
+      - Tighten cross-leg freshness and timestamp alignment constraints for opportunity decisions
+      - Recalibrate paper fill simulation bias against sampled real orderbook behavior
+      - Quantify and mitigate bundle non-atomic execution exposure risk
+      - Improve candidate coverage strategy to reduce short-window opportunity miss rate
+    acceptance_criteria:
+      - Candidate/strategy pipeline rejects non-complement or ambiguous pair mappings with explicit reason codes
+      - Opportunity evaluation uses stricter cross-leg timing constraints and exposes diagnostics in replay artifacts
+      - Paper replay report includes fill-model deviation summary and bundle exposure-risk summary
+      - Coverage metrics are available for scan hit-rate/opportunity miss estimation under configured scan loop
+    dod:
+      - Deterministic replay tests for pair validation and timing gates
+      - Strategy/paper calibration report captured under docs runbook or artifacts
+      - cargo test --all
 
   - id: AB-014
     title: Add cloud observability baseline (near-live stage)
