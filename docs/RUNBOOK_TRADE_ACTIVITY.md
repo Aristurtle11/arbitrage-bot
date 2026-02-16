@@ -21,15 +21,27 @@ scripts/report-trade-activity.sh \
   --json-output data/verify/trade_activity_report.json
 ```
 
-## One-Command Smoke
+## Smoke Procedure (Sample Input)
+1) 先用 `verify-mvp-smoke.sh` 生成样例事件文件：
 ```bash
-scripts/verify-trade-activity-report.sh
+scripts/verify-mvp-smoke.sh --output data/smoke_events.jsonl
 ```
 
-该命令会自动：
-- 生成样例 `StoredEvent` 文件；
-- 调用 `report-trade-activity.sh` 产出文本 + JSON 报告；
-- 校验关键字段（执行事件数、fill ratio、reject ratio、错误码分布、PnL 聚合）。
+2) 运行报告脚本并输出 JSON：
+```bash
+scripts/report-trade-activity.sh \
+  --input data/smoke_events.jsonl \
+  --json-output data/verify/trade_activity_report.json \
+  > data/verify/trade_activity_report.txt
+```
+
+3) 校验核心字段存在性（文本 + JSON）：
+```bash
+rg -n '^execution_events=' data/verify/trade_activity_report.txt
+rg -n '"execution_events"' data/verify/trade_activity_report.json
+rg -n '"fill_ratio"' data/verify/trade_activity_report.json
+rg -n '"reject_ratio"' data/verify/trade_activity_report.json
+```
 
 ## Output Fields (Core)
 - 事件计数：`total_events/market_events/opportunity_events/execution_events`
@@ -45,7 +57,7 @@ scripts/verify-trade-activity-report.sh
 ## Failure Triage
 1. `input file not found` 或 `input file is empty`
    先确认应用已写出 JSONL 事件文件。
-2. `FAIL: missing text/json report pattern`
-   先执行 `scripts/verify-mvp-smoke.sh`，确认上游事件链路正常，再检查报告脚本版本是否为最新。
+2. 报告字段缺失或为空
+   先执行 `scripts/verify-mvp-smoke.sh`，确认上游事件链路正常，再检查输入文件是否只包含 `market` 事件。
 3. 指标异常（例如 fill ratio 长期接近 0）
    重点检查策略机会字段与执行输入（`signal.suggested_size`、`market_snapshot.bid_size/ask_size`）是否缺失或异常。

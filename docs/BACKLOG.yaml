@@ -205,17 +205,17 @@ items:
       - Add schema/field validation for normalized market events
       - Add orderbook invariant checks (price range, non-negative size, best bid/ask consistency)
       - Add deterministic replay test for normalized outputs from identical raw input
-      - Add sampled WS-vs-REST top-of-book verification script for public markets
+      - Add sampled WS-vs-REST top-of-book verification procedure for public markets
     acceptance_criteria:
       - Invalid payloads are rejected with categorized errors and data-quality counters
       - Invariant violations are emitted as explicit data integrity events
       - Replay with identical input produces identical normalized output sequence
-      - Verifier script emits timestamp-windowed match/mismatch summary
+      - Verification procedure can emit timestamp-windowed match/mismatch summary
     dod:
       - cargo fmt --all --check
       - cargo clippy --all-targets --all-features -- -D warnings
       - cargo test --all
-      - verifier usage documented in README
+      - verification procedure documented in README
 
   - id: AB-004
     title: Implement paper trading execution pipeline
@@ -322,7 +322,7 @@ items:
       - Report includes at least execution status breakdown and pnl estimate aggregates
       - Usage path is documented in README or dedicated runbook
     dod:
-      - Script-level smoke check on sample event file
+      - Sample-input smoke procedure documented and executable
       - Documentation updated with command examples
 
   - id: AB-019

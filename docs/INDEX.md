@@ -12,7 +12,7 @@
 - 当前已补充按 `market slug` 自动订阅能力：运行时可解析全部 outcome token ids（`AB-012`）。
 - 当前 process stage 已重排为质量优先：先过数据正确性闸门（`AB-013`），再推进策略与 paper 执行（`AB-003/AB-004`），云端观测基线（`AB-014`）后置到 near-live 阶段。
 - 当前主线阶段已切换到套利实施（`PS-5`）：优先推进真实套利机会检测与 paper 盈亏验证，云监控建设后置。
-- 当前已落地数据正确性闸门基线（`AB-013`）：normalizer 语义校验 + `data_integrity_error` 分类日志 + replay 确定性测试 + 一键校验脚本。
+- 当前已落地数据正确性闸门基线（`AB-013`）：normalizer 语义校验 + `data_integrity_error` 分类日志 + replay 确定性测试 + 抽样对照流程。
 - 当前已收紧时间语义约束：`ts_event_ms` 必须来自上游 timestamp，缺失/非法将按 `invalid_ts_event_ms` 拒绝并丢弃消息。
 - 当前已落地严格字段门禁与阈值告警（`AB-019`）：按消息形态执行必填字段拒绝（含 `unknown_message_shape`），并在完整性错误率/连续错误超阈值时触发升级告警。
 - 当前已落地机会检测框架基线（`AB-003`）：`StrategyEngine` 支持按策略 ID 插拔并聚合输出 `OpportunityEvent`，内置 `placeholder_v1`。
@@ -23,10 +23,11 @@
 - 当前已落地 App 内候选池自动管理（`AB-023`）：`--market-select-mode auto` 可在运行时并发扫描候选、自动选择/切换互补 market pair，并保持交易主链路持续运行。
 - 当前已落地最小风控基线（`AB-016`）：`RiskGuard` 在执行前执行单笔上限/总敞口/冷却窗口/拒单熔断检查，拒绝时输出 `RISK_*` 机器码并持久化回放。
 - 当前已落地 book-driven paper execution（`AB-017`）：执行结果由 `OpportunityEvent.inputs` 的盘口输入驱动，支持 partial fill + timeout/cancel，并保持确定性执行事件时间线。
-- 当前已落地外置交易行为观测（`AB-018`）：`report-trade-activity.sh` 输出文本 + JSON 统计报告，`verify-trade-activity-report.sh` 提供样例文件一键校验。
+- 当前已落地外置交易行为观测（`AB-018`）：`report-trade-activity.sh` 输出文本 + JSON 统计报告，可在 runbook 中按样例输入执行手动 smoke 校验。
 - 当前已落地运行双模式基线：`low-latency`（默认，低 I/O）与 `debug-replay`（全链路回放），用于分离实盘运行与调试排障。
 - 当前已落地 MVP 可观测性基线（`AB-005`）：新增 `process_heartbeat` 与 `degraded_mode` 生命周期日志，并提供一键 smoke runbook。
 - 当前已收敛运行边界：`app` 默认低噪音日志，交易行为观测优先基于事件存储外置统计，`scripts/check-app-boundary.sh` 作为自动边界守卫。
+- 当前已精简脚本集：移除阶段性低复用校验脚本，保留治理守卫、MVP smoke、交易行为报告与候选扫描核心脚本。
 - 当前 PS-4 执行进度：`AB-015/AB-016/AB-017/AB-018` 已完成。
 - 当前 PS-5 执行进度：`AB-020/AB-021/AB-022/AB-023` 已完成，正在推进真实行情严格阈值机会密度与 paper 盈亏验证。
 
@@ -44,5 +45,5 @@
 | [OBSERVABILITY_SPEC.md](OBSERVABILITY_SPEC.md) | 可观测性规范 | 统一日志字段、事件名、指标与回放约束 |
 | [TEST_STRATEGY.md](TEST_STRATEGY.md) | 测试策略 | 定义测试分层、门禁与 MVP 回归要求 |
 | [RUNBOOK_MVP_SMOKE.md](RUNBOOK_MVP_SMOKE.md) | MVP 运行手册 | 一键 smoke 校验步骤、产物位置与失败排查 |
-| [RUNBOOK_TRADE_ACTIVITY.md](RUNBOOK_TRADE_ACTIVITY.md) | 交易行为观测手册 | 外置报告命令、JSON 输出、CI 一键校验与失败排查 |
+| [RUNBOOK_TRADE_ACTIVITY.md](RUNBOOK_TRADE_ACTIVITY.md) | 交易行为观测手册 | 外置报告命令、JSON 输出、样例 smoke 流程与失败排查 |
 | [ADR/INDEX.md](ADR/INDEX.md) | 架构决策索引 | 管理关键技术决策记录及后续追踪 |

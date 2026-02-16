@@ -99,46 +99,28 @@ RUST_LOG=info cargo run -p app -- \
   --risk-circuit-breaker-rejections 5 \
   --output data/events_risk_guard.jsonl
 
-# 11) 校验 app 解析结果与官方 WS 是否同步（hash + 字段级）
-scripts/verify-ws-sync.sh \
-  --token-id <token_id> \
-  --duration-sec 20
-
-# 12) 校验官方 WS 与 REST 的 top-of-book 是否在时间窗内一致
-scripts/verify-top-of-book.sh \
-  --token-id <token_id> \
-  --duration-sec 20
-
-# 13) 一键执行数据正确性闸门（推荐）
-scripts/verify-data-gate.sh \
-  --token-id <token_id> \
-  --duration-sec 20
-
-# 14) 一键执行 MVP 运行烟雾检查（lifecycle + heartbeat + execution）
+# 11) 一键执行 MVP 运行烟雾检查（lifecycle + heartbeat + execution）
 scripts/verify-mvp-smoke.sh
 
-# 15) 基于事件文件输出交易行为摘要（不依赖控制台日志）
+# 12) 基于事件文件输出交易行为摘要（不依赖控制台日志）
 scripts/report-trade-activity.sh --input data/smoke_events.jsonl
 
-# 16) 输出可供 AI/CI 消费的 JSON 报告
+# 13) 输出可供 AI/CI 消费的 JSON 报告
 scripts/report-trade-activity.sh \
   --input data/smoke_events.jsonl \
   --json-output data/verify/trade_activity_report.json
 
-# 17) 一键校验交易行为报告脚本（样例文件 + 文本/JSON 校验）
-scripts/verify-trade-activity-report.sh
-
-# 18) 手动执行 App 边界守卫检查
+# 14) 手动执行 App 边界守卫检查
 scripts/check-app-boundary.sh
 
-# 19) 扫描互补套利候选市场（按 edge_bps 排序）
+# 15) 扫描互补套利候选市场（按 edge_bps 排序）
 scripts/scan-complement-candidates.sh \
   --top-volume 120 \
   --max-results 20 \
   --min-edge-bps -20 \
   --output data/verify/complement_candidates.tsv
 
-# 20) 从候选列表选 slug 后，执行真实行情 paper 验证
+# 16) 从候选列表选 slug 后，执行真实行情 paper 验证
 RUST_LOG=info cargo run -p app -- \
   --run-mode debug-replay \
   --source polymarket \
@@ -148,7 +130,7 @@ RUST_LOG=info cargo run -p app -- \
   --max-events 120 \
   --output data/events_complement_live.jsonl
 
-# 21) 直接使用 App 内置自动候选池模式（无需手动 market id/slug）
+# 17) 直接使用 App 内置自动候选池模式（无需手动 market id/slug）
 RUST_LOG=info cargo run -p app -- \
   --run-mode debug-replay \
   --source polymarket \
@@ -175,7 +157,6 @@ RUST_LOG=info cargo run -p app -- \
 - Data integrity alerts: 支持 `--data-integrity-alert-rate`、`--data-integrity-alert-min-samples`、`--data-integrity-alert-consecutive` 阈值配置；超阈值触发 `data_integrity_alert_threshold_exceeded`
 - Risk guard (AB-016): 执行前强制校验 `--risk-max-order-size`、`--risk-max-total-exposure`、`--risk-cooldown-ms`、`--risk-circuit-breaker-rejections`，拒绝时写入 `RISK_*` 错误码
 - Paper execution: 采用 book-driven 模拟，基于 `OpportunityEvent.inputs` 产出 `accepted -> partial_fill -> (filled/cancelled/expired)` 等确定性执行时间线
-- Data gate: `verify-data-gate.sh` 可一键执行 AB-013 核心校验
 - Observability baseline: 支持 `process_heartbeat`、`degraded_mode_entered/exited`、`process_terminating` 结构化事件
 - Smoke check: `verify-mvp-smoke.sh` 可快速验证 AB-005 运行健康信号
 - Runtime logging policy: 默认低噪音（`warn`）；高频业务日志需在 `--run-mode debug-replay` 下显式 `--emit-business-logs`

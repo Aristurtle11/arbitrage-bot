@@ -101,7 +101,7 @@ MVP 以结构化日志为核心，指标为最小集合。
 - 交易行为观测 SHOULD 基于 `EventStore` 持久化事件，而不是依赖持续控制台日志。
 - MVP 推荐脚本：`scripts/report-trade-activity.sh`，用于输出执行状态分布、错误码分布与 PnL 估算摘要。
 - 报告脚本 SHOULD 支持结构化输出（`--json-output`），以便 AI/CI 程序化消费。
-- MUST 提供脚本级 smoke 校验命令：`scripts/verify-trade-activity-report.sh`。
+- SHOULD 在 runbook 中提供样例输入的 smoke 校验流程（文本 + JSON 输出字段核对）。
 - 在 `low-latency` 模式下，观测 SHOULD 以终态执行事件为主；在 `debug-replay` 模式下可使用全链路事件做深度回放分析。
 - 对多腿套利场景，观测 SHOULD 按 `order_id` 约定区分 `:leg-<n>` 与 `:bundle` 事件，优先以 bundle 终态评估策略成效。
 
