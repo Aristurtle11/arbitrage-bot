@@ -41,7 +41,7 @@ ws_reconnect_min_ms = 500
 ws_reconnect_max_ms = 30000
 
 [strategy]
-enabled = ["book_edge_v1"]
+enabled = ["book_edge_v1"]         # book_edge_v1 | complement_arb_v1 | placeholder_v1(alias)
 min_edge_bps = 5
 
 [execution.paper]
@@ -107,6 +107,7 @@ data_integrity_alert_consecutive = 3
 - V15: `observability.data_integrity_alert_rate` MUST 在 `(0, 1]`。
 - V16: `observability.data_integrity_alert_min_samples > 0`。
 - V17: `observability.data_integrity_alert_consecutive >= 1`。
+- V18: 当 `strategy.enabled` 包含 `complement_arb_v1` 时，`market.subscribe_market_ids` MUST 至少包含 2 个市场 ID（成对市场）。
 
 ## 6. Secret Policy
 - MVP SHOULD 不引入真实交易密钥。

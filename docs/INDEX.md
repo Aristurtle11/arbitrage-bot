@@ -11,11 +11,13 @@
 - 当前已补充市场状态聚合基线：`MarketStateStore` 对快照+增量事件做状态补全并喂给策略（`AB-011`）。
 - 当前已补充按 `market slug` 自动订阅能力：运行时可解析全部 outcome token ids（`AB-012`）。
 - 当前 process stage 已重排为质量优先：先过数据正确性闸门（`AB-013`），再推进策略与 paper 执行（`AB-003/AB-004`），云端观测基线（`AB-014`）后置到 near-live 阶段。
+- 当前主线阶段已切换到套利实施（`PS-5`）：优先推进真实套利机会检测与 paper 盈亏验证，云监控建设后置。
 - 当前已落地数据正确性闸门基线（`AB-013`）：normalizer 语义校验 + `data_integrity_error` 分类日志 + replay 确定性测试 + 一键校验脚本。
 - 当前已收紧时间语义约束：`ts_event_ms` 必须来自上游 timestamp，缺失/非法将按 `invalid_ts_event_ms` 拒绝并丢弃消息。
 - 当前已落地严格字段门禁与阈值告警（`AB-019`）：按消息形态执行必填字段拒绝（含 `unknown_message_shape`），并在完整性错误率/连续错误超阈值时触发升级告警。
 - 当前已落地机会检测框架基线（`AB-003`）：`StrategyEngine` 支持按策略 ID 插拔并聚合输出 `OpportunityEvent`，内置 `placeholder_v1`。
 - 当前已落地策略 v1（`AB-015`）：`book_edge_v1` 基于盘口 bid/ask/size 生成可执行机会字段（entry/target/edge_after_fee/suggested_size/ttl），并兼容 `placeholder_v1` 别名。
+- 当前已落地套利策略基线（`AB-020`）：`complement_arb_v1` 基于成对市场的 implied cost（YES ask + NO ask + fee）识别互补套利机会并输出可回放机会字段。
 - 当前已落地最小风控基线（`AB-016`）：`RiskGuard` 在执行前执行单笔上限/总敞口/冷却窗口/拒单熔断检查，拒绝时输出 `RISK_*` 机器码并持久化回放。
 - 当前已落地 book-driven paper execution（`AB-017`）：执行结果由 `OpportunityEvent.inputs` 的盘口输入驱动，支持 partial fill + timeout/cancel，并保持确定性执行事件时间线。
 - 当前已落地外置交易行为观测（`AB-018`）：`report-trade-activity.sh` 输出文本 + JSON 统计报告，`verify-trade-activity-report.sh` 提供样例文件一键校验。

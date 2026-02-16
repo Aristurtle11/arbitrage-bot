@@ -1,8 +1,8 @@
 // @Input 依赖: [domain 事件模型与 Strategy trait]
-// @Output 提供: [MarketStateStore 状态聚合器与占位机会检测策略实现]
-// @Pos 【身份】 策略引擎层 MVP 占位实现。
+// @Output 提供: [MarketStateStore 状态聚合器与可插拔机会检测策略实现]
+// @Pos 【身份】 策略引擎层实现。
 //      【权力】 聚合快照+增量行情状态，并从状态化事件生成机会事件。
-//      【约束】 当前仅用于流程打通，不代表真实套利逻辑。
+//      【约束】 当前执行引擎仍为单腿 paper 语义，多腿套利执行在后续阶段扩展。
 
 use domain::{now_ms, MarketEvent, OpportunityEvent, Strategy, StrategyContext, StrategyError};
 use num_traits::ToPrimitive;
@@ -168,6 +168,7 @@ impl StrategyEngine {
         ids: &[String],
         min_edge_bps: i64,
         fee_bps: i64,
+        market_ids: &[String],
     ) -> Result<Self, StrategyError> {
         if ids.is_empty() {
             return Err(StrategyError::InvalidInput(
@@ -184,7 +185,7 @@ impl StrategyEngine {
                 ));
             }
 
-            let plugin = build_builtin_strategy(strategy_id, min_edge_bps, fee_bps)?;
+            let plugin = build_builtin_strategy(strategy_id, min_edge_bps, fee_bps, market_ids)?;
             registered.push(RegisteredStrategy::new(strategy_id.to_string(), plugin)?);
         }
 
@@ -391,10 +392,257 @@ impl Strategy for BookEdgeStrategy {
     }
 }
 
+#[derive(Debug, Clone)]
+struct PairLegSnapshot {
+    market_id: String,
+    best_bid: Decimal,
+    best_ask: Decimal,
+    bid_size: Decimal,
+    ask_size: Decimal,
+    event_id: String,
+    ts_event_ms: i64,
+}
+
+impl PairLegSnapshot {
+    fn from_event(event: &MarketEvent) -> Option<Self> {
+        let best_bid = event.best_bid?;
+        let best_ask = event.best_ask?;
+        let bid_size = event.bid_size.unwrap_or(Decimal::ZERO);
+        let ask_size = event.ask_size.unwrap_or(Decimal::ZERO);
+        if best_bid <= Decimal::ZERO || best_ask <= Decimal::ZERO {
+            return None;
+        }
+        Some(Self {
+            market_id: event.market_id.clone(),
+            best_bid,
+            best_ask,
+            bid_size,
+            ask_size,
+            event_id: event.event_id.clone(),
+            ts_event_ms: event.ts_event_ms,
+        })
+    }
+}
+
+#[derive(Debug)]
+pub struct ComplementArbStrategy {
+    strategy_id: String,
+    min_edge_bps: i64,
+    fee_bps: i64,
+    default_ttl_ms: u64,
+    freshness_window_ms: i64,
+    pair_market_ids: Vec<String>,
+    legs: HashMap<String, PairLegSnapshot>,
+    next_id: u64,
+}
+
+impl ComplementArbStrategy {
+    pub fn new(
+        strategy_id: impl Into<String>,
+        min_edge_bps: i64,
+        fee_bps: i64,
+        market_ids: &[String],
+    ) -> Result<Self, StrategyError> {
+        let mut pair_market_ids = Vec::new();
+        for market_id in market_ids {
+            let value = market_id.trim();
+            if value.is_empty() {
+                continue;
+            }
+            if pair_market_ids.iter().any(|item| item == value) {
+                continue;
+            }
+            pair_market_ids.push(value.to_string());
+            if pair_market_ids.len() == 2 {
+                break;
+            }
+        }
+
+        if pair_market_ids.len() < 2 {
+            return Err(StrategyError::InvalidInput(
+                "complement_arb_v1 requires at least two market ids".to_string(),
+            ));
+        }
+
+        Ok(Self {
+            strategy_id: strategy_id.into(),
+            min_edge_bps,
+            fee_bps,
+            default_ttl_ms: 2_000,
+            freshness_window_ms: 5_000,
+            pair_market_ids,
+            legs: HashMap::new(),
+            next_id: 1,
+        })
+    }
+
+    fn next_opportunity_id(&mut self) -> String {
+        let id = self.next_id;
+        self.next_id += 1;
+        format!("{}-opp-{id}", self.strategy_id)
+    }
+}
+
+impl Strategy for ComplementArbStrategy {
+    fn on_market_event(
+        &mut self,
+        event: &MarketEvent,
+        _ctx: &StrategyContext,
+    ) -> Result<Vec<OpportunityEvent>, StrategyError> {
+        if !self.pair_market_ids.iter().any(|id| id == &event.market_id) {
+            return Ok(Vec::new());
+        }
+
+        let Some(snapshot) = PairLegSnapshot::from_event(event) else {
+            return Ok(Vec::new());
+        };
+        self.legs.insert(event.market_id.clone(), snapshot);
+
+        let leg_a_id = self.pair_market_ids[0].clone();
+        let leg_b_id = self.pair_market_ids[1].clone();
+        let (Some(leg_a), Some(leg_b)) = (self.legs.get(&leg_a_id), self.legs.get(&leg_b_id))
+        else {
+            return Ok(Vec::new());
+        };
+
+        let leg_a = leg_a.clone();
+        let leg_b = leg_b.clone();
+        let freshness_gap_ms = (leg_a.ts_event_ms - leg_b.ts_event_ms).abs();
+        if freshness_gap_ms > self.freshness_window_ms {
+            return Ok(Vec::new());
+        }
+
+        let fee_rate = Decimal::from(self.fee_bps) / Decimal::new(10_000, 0);
+        let per_leg_fee_multiplier = Decimal::ONE + fee_rate;
+        let implied_cost = (leg_a.best_ask + leg_b.best_ask) * per_leg_fee_multiplier;
+        let raw_edge = Decimal::ONE - implied_cost;
+        let edge_bps = (raw_edge * Decimal::new(10_000, 0))
+            .round_dp(0)
+            .to_i64()
+            .unwrap_or(0);
+
+        if edge_bps < self.min_edge_bps {
+            return Ok(Vec::new());
+        }
+
+        let (primary, hedge) = if leg_a.best_ask <= leg_b.best_ask {
+            (&leg_a, &leg_b)
+        } else {
+            (&leg_b, &leg_a)
+        };
+        let entry_price = primary.best_ask;
+        let target_price = (entry_price + raw_edge.max(Decimal::new(1, 4))).min(Decimal::ONE);
+        let suggested_size = primary
+            .ask_size
+            .min(hedge.ask_size)
+            .max(Decimal::new(1, 1))
+            .min(Decimal::new(100, 0));
+
+        let edge_component =
+            (Decimal::from(edge_bps.max(0)) / Decimal::new(1_000, 0)).min(Decimal::new(25, 2));
+        let freshness_component = if freshness_gap_ms <= 500 {
+            Decimal::new(20, 2)
+        } else if freshness_gap_ms <= 2_000 {
+            Decimal::new(10, 2)
+        } else {
+            Decimal::ZERO
+        };
+        let mut confidence = Decimal::new(55, 2) + edge_component + freshness_component;
+        if confidence > Decimal::new(95, 2) {
+            confidence = Decimal::new(95, 2);
+        }
+
+        debug!(
+            event_id = %event.event_id,
+            strategy_id = %self.strategy_id,
+            leg_a_market_id = %leg_a.market_id,
+            leg_b_market_id = %leg_b.market_id,
+            leg_a_best_ask = %leg_a.best_ask,
+            leg_b_best_ask = %leg_b.best_ask,
+            implied_cost = %implied_cost,
+            edge_bps,
+            freshness_gap_ms,
+            "complement arbitrage strategy evaluated market pair"
+        );
+
+        let gross_edge_bps = edge_bps + self.fee_bps;
+        let opportunity = OpportunityEvent {
+            opportunity_id: self.next_opportunity_id(),
+            run_id: event.run_id.clone(),
+            strategy_id: self.strategy_id.clone(),
+            market_id: primary.market_id.clone(),
+            edge_bps,
+            confidence,
+            reason: format!(
+                "complement-arb implied_cost={} edge_after_fee={}bps threshold={}bps",
+                implied_cost.round_dp(6),
+                edge_bps,
+                self.min_edge_bps
+            ),
+            inputs: serde_json::json!({
+                "event_id": event.event_id,
+                "run_id": event.run_id,
+                "strategy_version": "complement_arb_v1",
+                "pair": {
+                    "market_ids": [leg_a.market_id, leg_b.market_id],
+                    "freshness_gap_ms": freshness_gap_ms,
+                    "implied_cost": implied_cost,
+                    "raw_edge": raw_edge,
+                },
+                "legs": [
+                    {
+                        "market_id": leg_a.market_id,
+                        "best_bid": leg_a.best_bid,
+                        "best_ask": leg_a.best_ask,
+                        "bid_size": leg_a.bid_size,
+                        "ask_size": leg_a.ask_size,
+                        "event_id": leg_a.event_id,
+                        "ts_event_ms": leg_a.ts_event_ms,
+                    },
+                    {
+                        "market_id": leg_b.market_id,
+                        "best_bid": leg_b.best_bid,
+                        "best_ask": leg_b.best_ask,
+                        "bid_size": leg_b.bid_size,
+                        "ask_size": leg_b.ask_size,
+                        "event_id": leg_b.event_id,
+                        "ts_event_ms": leg_b.ts_event_ms,
+                    }
+                ],
+                "market_snapshot": {
+                    "best_bid": primary.best_bid,
+                    "best_ask": primary.best_ask,
+                    "bid_size": primary.bid_size,
+                    "ask_size": primary.ask_size,
+                },
+                "signal": {
+                    "side": "buy",
+                    "entry_price": entry_price,
+                    "target_price": target_price,
+                    "gross_edge_bps": gross_edge_bps,
+                    "edge_after_fee_bps": edge_bps,
+                    "suggested_size": suggested_size,
+                    "ttl_ms": self.default_ttl_ms,
+                },
+                "strategy_params": {
+                    "min_edge_bps": self.min_edge_bps,
+                    "fee_bps": self.fee_bps,
+                    "freshness_window_ms": self.freshness_window_ms,
+                },
+                "execution_note": "single-leg paper execution; multi-leg execution planned in later stage"
+            }),
+            ts_decision_ms: now_ms(),
+        };
+
+        Ok(vec![opportunity])
+    }
+}
+
 pub fn build_builtin_strategy(
     strategy_id: &str,
     min_edge_bps: i64,
     fee_bps: i64,
+    market_ids: &[String],
 ) -> Result<BoxedStrategy, StrategyError> {
     match strategy_id {
         "placeholder_v1" | "book_edge_v1" => Ok(Box::new(BookEdgeStrategy::new(
@@ -402,6 +650,12 @@ pub fn build_builtin_strategy(
             min_edge_bps,
             fee_bps,
         ))),
+        "complement_arb_v1" => Ok(Box::new(ComplementArbStrategy::new(
+            strategy_id.to_string(),
+            min_edge_bps,
+            fee_bps,
+            market_ids,
+        )?)),
         _ => Err(StrategyError::InvalidInput(format!(
             "unknown built-in strategy id: {strategy_id}"
         ))),
@@ -607,8 +861,13 @@ mod tests {
 
     #[test]
     fn strategy_engine_builds_from_builtin_ids() {
-        let mut engine = StrategyEngine::from_builtin_ids(&["placeholder_v1".to_string()], 1, 0)
-            .expect("strategy engine should build");
+        let mut engine = StrategyEngine::from_builtin_ids(
+            &["placeholder_v1".to_string()],
+            1,
+            0,
+            &["m1".to_string()],
+        )
+        .expect("strategy engine should build");
         let event = MarketEvent {
             event_id: "e1".to_string(),
             run_id: "run1".to_string(),
@@ -643,7 +902,12 @@ mod tests {
 
     #[test]
     fn strategy_engine_rejects_unknown_builtin_id() {
-        let err = match StrategyEngine::from_builtin_ids(&["unknown_v1".to_string()], 1, 0) {
+        let err = match StrategyEngine::from_builtin_ids(
+            &["unknown_v1".to_string()],
+            1,
+            0,
+            &["m1".to_string()],
+        ) {
             Ok(_) => panic!("unknown strategy id should fail"),
             Err(err) => err,
         };
@@ -694,5 +958,157 @@ mod tests {
         assert_eq!(out.len(), 1);
         assert_eq!(out[0].strategy_id, "fixed_v1");
         assert_eq!(out[0].opportunity_id, "fixed_v1-fixed");
+    }
+
+    #[test]
+    fn complement_arb_strategy_emits_opportunity_when_implied_cost_below_one() {
+        let mut strategy = ComplementArbStrategy::new(
+            "complement_arb_v1",
+            1,
+            0,
+            &["yes-token".to_string(), "no-token".to_string()],
+        )
+        .expect("strategy should build");
+
+        let yes = MarketEvent {
+            event_id: "yes-1".to_string(),
+            run_id: "run1".to_string(),
+            source: DataSource::Ws,
+            market_id: "yes-token".to_string(),
+            outcome_id: Some("yes".to_string()),
+            best_bid: Some(Decimal::new(42, 2)),
+            best_ask: Some(Decimal::new(43, 2)),
+            last_trade: None,
+            bid_size: Some(Decimal::new(20, 0)),
+            ask_size: Some(Decimal::new(20, 0)),
+            book_bids: vec![],
+            book_asks: vec![],
+            source_seq: Some(1),
+            recovery_applied: false,
+            ts_event_ms: 1_000,
+            ts_ingest_ms: 1_010,
+        };
+        let no = MarketEvent {
+            event_id: "no-1".to_string(),
+            run_id: "run1".to_string(),
+            source: DataSource::Ws,
+            market_id: "no-token".to_string(),
+            outcome_id: Some("no".to_string()),
+            best_bid: Some(Decimal::new(54, 2)),
+            best_ask: Some(Decimal::new(55, 2)),
+            last_trade: None,
+            bid_size: Some(Decimal::new(15, 0)),
+            ask_size: Some(Decimal::new(15, 0)),
+            book_bids: vec![],
+            book_asks: vec![],
+            source_seq: Some(2),
+            recovery_applied: false,
+            ts_event_ms: 1_100,
+            ts_ingest_ms: 1_110,
+        };
+
+        let out_first = strategy
+            .on_market_event(
+                &yes,
+                &StrategyContext {
+                    run_id: "run1".to_string(),
+                },
+            )
+            .expect("first leg should succeed");
+        assert!(
+            out_first.is_empty(),
+            "single leg should not emit pair opportunity"
+        );
+
+        let out_second = strategy
+            .on_market_event(
+                &no,
+                &StrategyContext {
+                    run_id: "run1".to_string(),
+                },
+            )
+            .expect("second leg should succeed");
+        assert_eq!(out_second.len(), 1);
+        assert_eq!(out_second[0].strategy_id, "complement_arb_v1");
+        assert!(
+            out_second[0].edge_bps > 0,
+            "implied cost below 1 should yield positive edge"
+        );
+    }
+
+    #[test]
+    fn complement_arb_strategy_no_op_when_edge_below_threshold() {
+        let mut strategy = ComplementArbStrategy::new(
+            "complement_arb_v1",
+            150,
+            0,
+            &["yes-token".to_string(), "no-token".to_string()],
+        )
+        .expect("strategy should build");
+
+        let yes = MarketEvent {
+            event_id: "yes-1".to_string(),
+            run_id: "run1".to_string(),
+            source: DataSource::Ws,
+            market_id: "yes-token".to_string(),
+            outcome_id: Some("yes".to_string()),
+            best_bid: Some(Decimal::new(49, 2)),
+            best_ask: Some(Decimal::new(50, 2)),
+            last_trade: None,
+            bid_size: Some(Decimal::new(10, 0)),
+            ask_size: Some(Decimal::new(10, 0)),
+            book_bids: vec![],
+            book_asks: vec![],
+            source_seq: Some(1),
+            recovery_applied: false,
+            ts_event_ms: 1_000,
+            ts_ingest_ms: 1_010,
+        };
+        let no = MarketEvent {
+            event_id: "no-1".to_string(),
+            run_id: "run1".to_string(),
+            source: DataSource::Ws,
+            market_id: "no-token".to_string(),
+            outcome_id: Some("no".to_string()),
+            best_bid: Some(Decimal::new(49, 2)),
+            best_ask: Some(Decimal::new(50, 2)),
+            last_trade: None,
+            bid_size: Some(Decimal::new(10, 0)),
+            ask_size: Some(Decimal::new(10, 0)),
+            book_bids: vec![],
+            book_asks: vec![],
+            source_seq: Some(2),
+            recovery_applied: false,
+            ts_event_ms: 1_100,
+            ts_ingest_ms: 1_110,
+        };
+
+        let _ = strategy
+            .on_market_event(
+                &yes,
+                &StrategyContext {
+                    run_id: "run1".to_string(),
+                },
+            )
+            .expect("first leg should succeed");
+        let out = strategy
+            .on_market_event(
+                &no,
+                &StrategyContext {
+                    run_id: "run1".to_string(),
+                },
+            )
+            .expect("second leg should succeed");
+        assert!(
+            out.is_empty(),
+            "high threshold should suppress weak complement edge"
+        );
+    }
+
+    #[test]
+    fn complement_arb_strategy_requires_two_market_ids() {
+        let err = ComplementArbStrategy::new("complement_arb_v1", 1, 0, &["only-one".to_string()])
+            .expect_err("missing second market id should fail");
+        assert!(err.to_string().contains("requires at least two market ids"));
     }
 }

@@ -846,8 +846,12 @@ async fn main() -> Result<()> {
 
     let mut ingestion = build_runtime(&run_id, &cfg);
     let normalizer = SimpleEventNormalizer;
-    let mut strategy =
-        StrategyEngine::from_builtin_ids(&cfg.strategies, cfg.min_edge_bps, cfg.fee_bps)?;
+    let mut strategy = StrategyEngine::from_builtin_ids(
+        &cfg.strategies,
+        cfg.min_edge_bps,
+        cfg.fee_bps,
+        &cfg.market_ids,
+    )?;
     let mut market_state = MarketStateStore::new();
     let mut execution = PaperExecutionEngine::new(cfg.fee_bps, cfg.order_size);
     let mut risk_guard = RiskGuard::new();
@@ -1166,8 +1170,13 @@ mod tests {
             .await
             .expect("store should be created");
         let mut state_store = MarketStateStore::new();
-        let mut strategy = StrategyEngine::from_builtin_ids(&["placeholder_v1".to_string()], 1, 0)
-            .expect("strategy engine should be created");
+        let mut strategy = StrategyEngine::from_builtin_ids(
+            &["placeholder_v1".to_string()],
+            1,
+            0,
+            &["market-1".to_string()],
+        )
+        .expect("strategy engine should be created");
         let mut execution = PaperExecutionEngine::new(0, Decimal::new(10, 0));
 
         let market_event = MarketEvent {
@@ -1274,8 +1283,13 @@ mod tests {
             .await
             .expect("store should be created");
         let mut state_store = MarketStateStore::new();
-        let mut strategy = StrategyEngine::from_builtin_ids(&["book_edge_v1".to_string()], 1, 0)
-            .expect("strategy engine should be created");
+        let mut strategy = StrategyEngine::from_builtin_ids(
+            &["book_edge_v1".to_string()],
+            1,
+            0,
+            &["market-1".to_string()],
+        )
+        .expect("strategy engine should be created");
         let mut execution = PaperExecutionEngine::new(0, Decimal::new(10, 0));
         let mut risk_guard = RiskGuard::new();
         let reject_cfg = RiskGuardConfig {
@@ -1421,9 +1435,13 @@ mod tests {
                 .await
                 .expect("store should be created");
             let mut state_store = MarketStateStore::new();
-            let mut strategy =
-                StrategyEngine::from_builtin_ids(&["book_edge_v1".to_string()], 1, 0)
-                    .expect("strategy engine should be created");
+            let mut strategy = StrategyEngine::from_builtin_ids(
+                &["book_edge_v1".to_string()],
+                1,
+                0,
+                &["market-1".to_string()],
+            )
+            .expect("strategy engine should be created");
             let mut execution = PaperExecutionEngine::new(0, Decimal::new(10, 0));
 
             let market_event = MarketEvent {

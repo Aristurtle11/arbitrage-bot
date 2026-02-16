@@ -53,6 +53,16 @@ process_stages:
       - External activity report can summarize execution behavior without console log dependency
 
   - id: PS-5
+    name: Arbitrage Implementation
+    status: in_progress
+    objective: 在真实公开行情上落地可执行套利机会检测并进入 paper 盈亏验证。
+    items: [AB-020, AB-021]
+    stage_exit_criteria:
+      - Complement arbitrage strategy emits stable opportunities on paired markets
+      - Paper execution replay includes opportunity-to-execution trace for arbitrage strategy
+      - Sampled paper runs produce non-negative pnl_estimate under controlled thresholds
+
+  - id: PS-6
     name: Cloud Ops Readiness
     status: pending
     objective: 使用现成监控栈完成云端运营可观测性（近 live 阶段再完成）。
@@ -61,7 +71,7 @@ process_stages:
       - Runtime and PnL metrics are externally scrapeable
       - Alerting and cloud incident runbook are in place
 
-  - id: PS-6
+  - id: PS-7
     name: Governance Evolution
     status: pending
     objective: 持续保持分形治理与文档演进纪律。
@@ -331,6 +341,42 @@ items:
       - Unit tests cover required-field rejection and unknown shape rejection
       - Unit tests cover threshold trigger logic
       - cargo test --all
+
+  - id: AB-020
+    title: Implement complement arbitrage strategy v1
+    priority: P0
+    status: done
+    type: feature
+    dependencies: [AB-015, AB-013]
+    scope:
+      - Add built-in strategy `complement_arb_v1` for paired YES/NO token markets
+      - Emit arbitrage opportunities when implied paired ask cost (after fee) is below 1
+      - Persist pair-leg snapshots and machine-readable strategy inputs for replay
+    acceptance_criteria:
+      - Strategy emits opportunity only when both legs are present and freshness constraint is met
+      - Opportunity payload includes pair market ids, leg snapshots, implied cost, and edge fields
+      - Strategy engine supports loading `complement_arb_v1` via existing plugin ID path
+    dod:
+      - Unit tests cover emit/no-op/config-validation paths
+      - cargo test --all
+
+  - id: AB-021
+    title: Upgrade paper execution for multi-leg arbitrage bundles
+    priority: P0
+    status: todo
+    type: feature
+    dependencies: [AB-020, AB-017]
+    scope:
+      - Extend execution input model from single-leg signal to multi-leg bundle intents
+      - Simulate bundle fill outcomes with leg-level state and atomicity constraints
+      - Persist bundle-level execution timeline for deterministic replay
+    acceptance_criteria:
+      - Complement arbitrage opportunities execute as two-leg paper bundles
+      - Replay can reconstruct bundle status and per-leg fill breakdown deterministically
+      - Risk guard evaluates both leg-level and bundle-level exposure limits
+    dod:
+      - State-machine unit tests for bundle fill/partial/abort paths
+      - Integration test for pair opportunity -> bundle execution -> persisted replay
 
   - id: AB-014
     title: Add cloud observability baseline (near-live stage)
