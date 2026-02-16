@@ -30,6 +30,7 @@ mode = "paper"                    # MUST be "paper" in MVP
 run_mode = "low-latency"          # low-latency | debug-replay
 run_id = "auto"
 log_level = "info"
+max_events = 20                   # >0: 有上限; -1: 无限运行
 
 [market]
 source = "mock"                   # mock | polymarket
@@ -96,6 +97,7 @@ data_integrity_alert_consecutive = 3
 | `ARB_STORAGE_PATH` | `storage.path` | NO | YES |
 
 当前 `app` 运行时以 CLI 参数生效，关键映射如下：
+- `--max-events` -> `runtime.max_events`
 - `--market-select-mode` -> `market.select_mode`
 - `--data-integrity-alert-rate` -> `observability.data_integrity_alert_rate`
 - `--data-integrity-alert-min-samples` -> `observability.data_integrity_alert_min_samples`
@@ -131,6 +133,7 @@ data_integrity_alert_consecutive = 3
 - V19: `market.select_mode` MUST 在 `manual|auto` 中。
 - V20: `market.select_mode=auto` MUST 仅在 `market.source=polymarket` 下启用，且不接受手工 `subscribe_market_ids/market_slug` 输入。
 - V21: `scan.market_limit/top_volume/max_workers/interval_ms/candidate_pool_size/request_timeout_ms` MUST `> 0`。
+- V22: `runtime.max_events` MUST 为 `-1`（无限运行）或正整数（有限运行）。
 
 ## 6. Secret Policy
 - MVP SHOULD 不引入真实交易密钥。

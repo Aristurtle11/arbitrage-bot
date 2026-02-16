@@ -135,7 +135,7 @@ struct AppConfig {
     market_slug: Option<String>,
     market_ws_url: String,
     market_rest_url: String,
-    max_events: usize,
+    max_events: i64,
     event_delay_ms: u64,
     heartbeat_interval_ms: u64,
     emit_business_logs: bool,
@@ -1191,7 +1191,7 @@ fn parse_args() -> Result<AppConfig> {
                 let value = args
                     .next()
                     .ok_or_else(|| anyhow!("--max-events requires a value"))?;
-                cfg.max_events = value.parse::<usize>()?;
+                cfg.max_events = value.parse::<i64>()?;
             }
             "--event-delay-ms" => {
                 let value = args
@@ -1376,6 +1376,9 @@ fn parse_args() -> Result<AppConfig> {
     if cfg.heartbeat_interval_ms == 0 {
         return Err(anyhow!("--heartbeat-interval-ms must be > 0"));
     }
+    if cfg.max_events == 0 || cfg.max_events < -1 {
+        return Err(anyhow!("--max-events must be -1 or > 0"));
+    }
     if cfg.order_size <= Decimal::ZERO {
         return Err(anyhow!("--order-size must be > 0"));
     }
@@ -1430,7 +1433,7 @@ fn print_help() {
            --market-slug <slug>          Resolve slug to all outcome token ids (polymarket)\n\
            --ws-url <URL>                Market websocket url\n\
            --rest-url <URL>              REST snapshot base url\n\
-           --max-events <N>              Number of events to process before exit (default: 20)\n\
+           --max-events <-1|N>           Number of events to process before exit; -1 means unlimited (default: 20)\n\
            --event-delay-ms <MS>         Mock delay between messages (default: 50)\n\
            --heartbeat-interval-ms <MS>  Heartbeat interval for process health log (default: 5000)\n\
            --emit-business-logs          Emit high-frequency opportunity/order lifecycle logs (default: off)\n\
@@ -1483,9 +1486,11 @@ fn init_tracing() -> WorkerGuard {
 fn build_runtime(run_id: &str, cfg: &AppConfig) -> IngestionRuntime {
     match cfg.source {
         MarketSource::Mock => {
-            let stream =
-                MockMarketStream::new(run_id.to_string(), cfg.event_delay_ms, cfg.max_events)
-                    .with_disconnect_every(cfg.simulate_disconnect_every);
+            let stream = match max_events_limit(cfg.max_events) {
+                Some(limit) => MockMarketStream::new(run_id.to_string(), cfg.event_delay_ms, limit),
+                None => MockMarketStream::unlimited(run_id.to_string(), cfg.event_delay_ms),
+            }
+            .with_disconnect_every(cfg.simulate_disconnect_every);
             let snapshot = MockSnapshotClient;
             let ingestion = ResilientIngestion::new(
                 stream,
@@ -1512,6 +1517,14 @@ fn build_runtime(run_id: &str, cfg: &AppConfig) -> IngestionRuntime {
             );
             IngestionRuntime::Polymarket(Box::new(ingestion))
         }
+    }
+}
+
+fn max_events_limit(max_events: i64) -> Option<usize> {
+    if max_events == -1 {
+        None
+    } else {
+        Some(max_events as usize)
     }
 }
 
@@ -1600,6 +1613,7 @@ async fn main() -> Result<()> {
         active_market_ids = ?active_selection.market_ids,
         strategies = ?cfg.strategies,
         max_events = cfg.max_events,
+        max_events_unlimited = cfg.max_events == -1,
         event_delay_ms = cfg.event_delay_ms,
         heartbeat_interval_ms = cfg.heartbeat_interval_ms,
         emit_business_logs = business_logs_enabled,
@@ -1867,9 +1881,11 @@ async fn main() -> Result<()> {
         health.maybe_recover_degraded(&run_id, now_ms);
         health.maybe_emit_heartbeat(&run_id, &stats, now_ms, cfg.heartbeat_interval_ms);
 
-        if stats.raw_messages >= cfg.max_events {
-            info!(max_events = cfg.max_events, "max event threshold reached");
-            break;
+        if let Some(limit) = max_events_limit(cfg.max_events) {
+            if stats.raw_messages >= limit {
+                info!(max_events = cfg.max_events, "max event threshold reached");
+                break;
+            }
         }
     }
 

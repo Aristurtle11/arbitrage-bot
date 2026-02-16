@@ -296,57 +296,22 @@ pub struct MockMarketStream {
     delay_ms: u64,
     disconnect_every: Option<usize>,
     injected_disconnect_points: HashSet<usize>,
-    messages: Vec<RawMarketMessage>,
+    run_id: String,
+    max_events: Option<usize>,
+    base_ts_ms: i64,
+    pending_duplicate: Option<RawMarketMessage>,
 }
 
 impl MockMarketStream {
     pub fn new(run_id: String, delay_ms: u64, max_events: usize) -> Self {
-        let mut messages = Vec::with_capacity(max_events + (max_events / 7) + 1);
-        let base_ts = now_ms();
+        Self::new_inner(run_id, delay_ms, Some(max_events))
+    }
 
-        for idx in 0..max_events {
-            let bid = Decimal::new(45 + (idx % 5) as i64, 2);
-            let ask = if idx % 4 == 0 {
-                bid - Decimal::new(1, 2)
-            } else {
-                bid + Decimal::new(2, 2)
-            };
-            let book_bids = vec![OrderBookLevel {
-                price: bid,
-                size: Decimal::new(10 + (idx % 3) as i64, 0),
-            }];
-            let book_asks = vec![OrderBookLevel {
-                price: ask,
-                size: Decimal::new(8 + (idx % 4) as i64, 0),
-            }];
+    pub fn unlimited(run_id: String, delay_ms: u64) -> Self {
+        Self::new_inner(run_id, delay_ms, None)
+    }
 
-            let event = RawMarketMessage {
-                event_id: format!("ws-{idx}"),
-                run_id: run_id.clone(),
-                source: DataSource::Ws,
-                market_id: "market-1".to_string(),
-                outcome_id: Some("yes".to_string()),
-                best_bid: Some(bid),
-                best_ask: Some(ask),
-                last_trade: Some((bid + ask) / Decimal::new(2, 0)),
-                bid_size: book_bids.first().map(|x| x.size),
-                ask_size: book_asks.first().map(|x| x.size),
-                book_bids,
-                book_asks,
-                source_seq: Some((idx + 1) as u64),
-                recovery_applied: false,
-                ts_event_ms: base_ts + (idx as i64 * 100),
-                ts_ingest_ms: base_ts + (idx as i64 * 100) + 5,
-            };
-            messages.push(event.clone());
-
-            if idx > 0 && idx % 7 == 0 {
-                let mut duplicate = event;
-                duplicate.ts_ingest_ms += 1;
-                messages.push(duplicate);
-            }
-        }
-
+    fn new_inner(run_id: String, delay_ms: u64, max_events: Option<usize>) -> Self {
         Self {
             connected: false,
             needs_reconnect: false,
@@ -354,7 +319,47 @@ impl MockMarketStream {
             delay_ms,
             disconnect_every: None,
             injected_disconnect_points: HashSet::new(),
-            messages,
+            run_id,
+            max_events,
+            base_ts_ms: now_ms(),
+            pending_duplicate: None,
+        }
+    }
+
+    fn build_message(&self, idx: usize) -> RawMarketMessage {
+        let bid = Decimal::new(45 + (idx % 5) as i64, 2);
+        let ask = if idx.is_multiple_of(4) {
+            bid - Decimal::new(1, 2)
+        } else {
+            bid + Decimal::new(2, 2)
+        };
+        let book_bids = vec![OrderBookLevel {
+            price: bid,
+            size: Decimal::new(10 + (idx % 3) as i64, 0),
+        }];
+        let book_asks = vec![OrderBookLevel {
+            price: ask,
+            size: Decimal::new(8 + (idx % 4) as i64, 0),
+        }];
+        let ts_event_ms = self.base_ts_ms + (idx as i64 * 100);
+
+        RawMarketMessage {
+            event_id: format!("ws-{idx}"),
+            run_id: self.run_id.clone(),
+            source: DataSource::Ws,
+            market_id: "market-1".to_string(),
+            outcome_id: Some("yes".to_string()),
+            best_bid: Some(bid),
+            best_ask: Some(ask),
+            last_trade: Some((bid + ask) / Decimal::new(2, 0)),
+            bid_size: book_bids.first().map(|x| x.size),
+            ask_size: book_asks.first().map(|x| x.size),
+            book_bids,
+            book_asks,
+            source_seq: Some((idx + 1) as u64),
+            recovery_applied: false,
+            ts_event_ms,
+            ts_ingest_ms: ts_event_ms + 5,
         }
     }
 
@@ -388,14 +393,9 @@ impl MarketStream for MockMarketStream {
             ));
         }
 
-        if self.cursor >= self.messages.len() {
-            return Ok(None);
-        }
-
         if let Some(every) = self.disconnect_every {
             let disconnect_point = self.cursor;
             if disconnect_point > 0
-                && disconnect_point < self.messages.len()
                 && disconnect_point.is_multiple_of(every)
                 && self.injected_disconnect_points.insert(disconnect_point)
             {
@@ -411,12 +411,25 @@ impl MarketStream for MockMarketStream {
             sleep(Duration::from_millis(self.delay_ms)).await;
         }
 
-        let item = self
-            .messages
-            .get(self.cursor)
-            .cloned()
-            .ok_or_else(|| IngestionError::Read("cursor out of range".to_string()))?;
+        if let Some(item) = self.pending_duplicate.take() {
+            debug!(event_id = %item.event_id, source_seq = ?item.source_seq, "mock message emitted");
+            return Ok(Some(item));
+        }
+
+        if matches!(self.max_events, Some(limit) if self.cursor >= limit) {
+            return Ok(None);
+        }
+
+        let idx = self.cursor;
+        let item = self.build_message(idx);
         self.cursor += 1;
+
+        if idx > 0 && idx.is_multiple_of(7) {
+            let mut duplicate = item.clone();
+            duplicate.ts_ingest_ms += 1;
+            self.pending_duplicate = Some(duplicate);
+        }
+
         debug!(event_id = %item.event_id, source_seq = ?item.source_seq, "mock message emitted");
         Ok(Some(item))
     }

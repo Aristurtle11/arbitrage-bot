@@ -25,6 +25,7 @@
 - 当前已落地 book-driven paper execution（`AB-017`）：执行结果由 `OpportunityEvent.inputs` 的盘口输入驱动，支持 partial fill + timeout/cancel，并保持确定性执行事件时间线。
 - 当前已落地外置交易行为观测（`AB-018`）：`report-trade-activity.sh` 输出文本 + JSON 统计报告，可在 runbook 中按样例输入执行手动 smoke 校验。
 - 当前已落地运行双模式基线：`low-latency`（默认，低 I/O）与 `debug-replay`（全链路回放），用于分离实盘运行与调试排障。
+- 当前已补充运行上限语义：`--max-events -1` 表示无限运行，正整数表示处理条数上限后退出。
 - 当前已落地 MVP 可观测性基线（`AB-005`）：新增 `process_heartbeat` 与 `degraded_mode` 生命周期日志，并提供一键 smoke runbook。
 - 当前已收敛运行边界：`app` 默认低噪音日志，交易行为观测优先基于事件存储外置统计，`scripts/check-app-boundary.sh` 作为自动边界守卫。
 - 当前已精简脚本集：移除阶段性低复用校验脚本，保留治理守卫、MVP smoke、交易行为报告与候选扫描核心脚本。

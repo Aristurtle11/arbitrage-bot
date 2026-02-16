@@ -5,4 +5,4 @@
 
 | 成员 | 地位 | 功能 |
 | --- | --- | --- |
-| [lib.rs](lib.rs) | 市场适配实现 | mock 流、Polymarket WS/REST adapter（支持数组盘口快照 + `price_changes` 增量）、断线重连+REST fallback、去重协调器、带语义校验的数据归一化器（schema/invariant，缺失上游 timestamp 直接拒绝，且按消息形态执行必填字段校验并拒绝未知形态） |
+| [lib.rs](lib.rs) | 市场适配实现 | mock 流（支持有限事件与无限事件两种模式）、Polymarket WS/REST adapter（支持数组盘口快照 + `price_changes` 增量）、断线重连+REST fallback、去重协调器、带语义校验的数据归一化器（schema/invariant，缺失上游 timestamp 直接拒绝，且按消息形态执行必填字段校验并拒绝未知形态） |
