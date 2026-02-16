@@ -23,7 +23,7 @@ use risk_guard::{build_risk_rejection_event, RiskDecision, RiskGuard, RiskGuardC
 use rust_decimal::Decimal;
 use serde::Deserialize;
 use std::collections::{HashSet, VecDeque};
-use tracing::{debug, info, warn};
+use tracing::{debug, error, info, warn};
 use tracing_appender::non_blocking::WorkerGuard;
 use tracing_subscriber::EnvFilter;
 use uuid::Uuid;
@@ -31,6 +31,16 @@ use uuid::Uuid;
 const GAMMA_MARKETS_URL: &str = "https://gamma-api.polymarket.com/markets";
 const HEARTBEAT_WINDOW_MS: i64 = 60_000;
 const DEGRADED_RECOVER_WINDOW_MS: i64 = 30_000;
+const DEFAULT_DATA_INTEGRITY_ALERT_RATE: f64 = 0.01;
+const DEFAULT_DATA_INTEGRITY_ALERT_MIN_SAMPLES: usize = 20;
+const DEFAULT_DATA_INTEGRITY_ALERT_CONSECUTIVE: usize = 3;
+
+#[derive(Debug, Clone, Copy)]
+struct DataIntegrityAlertPolicy {
+    error_rate: f64,
+    min_samples: usize,
+    consecutive_errors: usize,
+}
 
 #[derive(Debug, Clone)]
 enum MarketSource {
@@ -103,6 +113,9 @@ struct AppConfig {
     risk_max_total_exposure: Decimal,
     risk_cooldown_ms: u64,
     risk_circuit_breaker_rejections: u32,
+    data_integrity_alert_rate: f64,
+    data_integrity_alert_min_samples: usize,
+    data_integrity_alert_consecutive: usize,
     output_path: String,
 }
 
@@ -128,6 +141,9 @@ impl Default for AppConfig {
             risk_max_total_exposure: Decimal::new(500, 0),
             risk_cooldown_ms: 0,
             risk_circuit_breaker_rejections: 5,
+            data_integrity_alert_rate: DEFAULT_DATA_INTEGRITY_ALERT_RATE,
+            data_integrity_alert_min_samples: DEFAULT_DATA_INTEGRITY_ALERT_MIN_SAMPLES,
+            data_integrity_alert_consecutive: DEFAULT_DATA_INTEGRITY_ALERT_CONSECUTIVE,
             output_path: "data/events.jsonl".to_string(),
         }
     }
@@ -170,16 +186,22 @@ struct RuntimeHealth {
     last_heartbeat_ts_ms: i64,
     raw_message_times: VecDeque<i64>,
     market_event_times: VecDeque<i64>,
+    data_integrity_error_times: VecDeque<i64>,
+    consecutive_data_integrity_errors: usize,
+    data_integrity_alert_policy: DataIntegrityAlertPolicy,
 }
 
 impl RuntimeHealth {
-    fn new(now_ms: i64) -> Self {
+    fn new(now_ms: i64, data_integrity_alert_policy: DataIntegrityAlertPolicy) -> Self {
         Self {
             degraded: false,
             last_data_integrity_error_ts_ms: None,
             last_heartbeat_ts_ms: now_ms,
             raw_message_times: VecDeque::new(),
             market_event_times: VecDeque::new(),
+            data_integrity_error_times: VecDeque::new(),
+            consecutive_data_integrity_errors: 0,
+            data_integrity_alert_policy,
         }
     }
 
@@ -193,15 +215,53 @@ impl RuntimeHealth {
         self.prune_old(ts_ms);
     }
 
+    fn mark_data_integrity_success(&mut self) {
+        self.consecutive_data_integrity_errors = 0;
+    }
+
     fn mark_data_integrity_error(&mut self, run_id: &str, ts_ms: i64) {
         self.last_data_integrity_error_ts_ms = Some(ts_ms);
+        self.data_integrity_error_times.push_back(ts_ms);
+        self.consecutive_data_integrity_errors += 1;
+        self.prune_old(ts_ms);
+
+        let raw_1m = self.raw_message_times.len();
+        let errors_1m = self.data_integrity_error_times.len();
+        let error_rate_1m = if raw_1m == 0 {
+            0.0
+        } else {
+            errors_1m as f64 / raw_1m as f64
+        };
+
+        let alert_triggered = should_raise_data_integrity_alert(
+            raw_1m,
+            errors_1m,
+            self.consecutive_data_integrity_errors,
+            self.data_integrity_alert_policy,
+        );
+        if !alert_triggered {
+            return;
+        }
+
+        error!(
+            event_name = "data_integrity_alert_threshold_exceeded",
+            run_id = %run_id,
+            raw_messages_1m = raw_1m,
+            data_integrity_errors_1m = errors_1m,
+            data_integrity_error_rate_1m = error_rate_1m,
+            consecutive_data_integrity_errors = self.consecutive_data_integrity_errors,
+            threshold_error_rate = self.data_integrity_alert_policy.error_rate,
+            threshold_min_samples = self.data_integrity_alert_policy.min_samples,
+            threshold_consecutive_errors = self.data_integrity_alert_policy.consecutive_errors,
+            "data_integrity_alert_threshold_exceeded"
+        );
 
         if !self.degraded {
             self.degraded = true;
             warn!(
                 event_name = "degraded_mode_entered",
                 run_id = %run_id,
-                reason = "data_integrity_error",
+                reason = "data_integrity_alert_threshold_exceeded",
                 "degraded_mode_entered"
             );
         }
@@ -253,6 +313,9 @@ impl RuntimeHealth {
             risk_rejections = stats.risk_rejections,
             raw_messages_1m = self.raw_message_times.len(),
             market_events_1m = self.market_event_times.len(),
+            data_integrity_errors_1m = self.data_integrity_error_times.len(),
+            data_integrity_error_rate_1m = self.data_integrity_error_rate_1m(),
+            consecutive_data_integrity_errors = self.consecutive_data_integrity_errors,
             degraded_mode = self.degraded,
             pipeline_backlog = 0usize,
             "process_heartbeat"
@@ -275,7 +338,41 @@ impl RuntimeHealth {
         ) {
             self.market_event_times.pop_front();
         }
+
+        while matches!(
+            self.data_integrity_error_times.front(),
+            Some(ts_ms) if now_ms - *ts_ms > HEARTBEAT_WINDOW_MS
+        ) {
+            self.data_integrity_error_times.pop_front();
+        }
     }
+
+    fn data_integrity_error_rate_1m(&self) -> f64 {
+        if self.raw_message_times.is_empty() {
+            return 0.0;
+        }
+        self.data_integrity_error_times.len() as f64 / self.raw_message_times.len() as f64
+    }
+}
+
+fn should_raise_data_integrity_alert(
+    raw_messages_1m: usize,
+    data_integrity_errors_1m: usize,
+    consecutive_data_integrity_errors: usize,
+    policy: DataIntegrityAlertPolicy,
+) -> bool {
+    if consecutive_data_integrity_errors >= policy.consecutive_errors {
+        return true;
+    }
+    if raw_messages_1m < policy.min_samples {
+        return false;
+    }
+    if raw_messages_1m == 0 {
+        return false;
+    }
+
+    let error_rate = data_integrity_errors_1m as f64 / raw_messages_1m as f64;
+    error_rate >= policy.error_rate
 }
 
 enum IngestionRuntime {
@@ -525,6 +622,24 @@ fn parse_args() -> Result<AppConfig> {
                     .ok_or_else(|| anyhow!("--risk-circuit-breaker-rejections requires a value"))?;
                 cfg.risk_circuit_breaker_rejections = value.parse::<u32>()?;
             }
+            "--data-integrity-alert-rate" => {
+                let value = args
+                    .next()
+                    .ok_or_else(|| anyhow!("--data-integrity-alert-rate requires a value"))?;
+                cfg.data_integrity_alert_rate = value.parse::<f64>()?;
+            }
+            "--data-integrity-alert-min-samples" => {
+                let value = args.next().ok_or_else(|| {
+                    anyhow!("--data-integrity-alert-min-samples requires a value")
+                })?;
+                cfg.data_integrity_alert_min_samples = value.parse::<usize>()?;
+            }
+            "--data-integrity-alert-consecutive" => {
+                let value = args.next().ok_or_else(|| {
+                    anyhow!("--data-integrity-alert-consecutive requires a value")
+                })?;
+                cfg.data_integrity_alert_consecutive = value.parse::<usize>()?;
+            }
             "--output" => {
                 cfg.output_path = args
                     .next()
@@ -569,6 +684,15 @@ fn parse_args() -> Result<AppConfig> {
     if cfg.risk_max_total_exposure <= Decimal::ZERO {
         return Err(anyhow!("--risk-max-total-exposure must be > 0"));
     }
+    if !(cfg.data_integrity_alert_rate > 0.0 && cfg.data_integrity_alert_rate <= 1.0) {
+        return Err(anyhow!("--data-integrity-alert-rate must be within (0, 1]"));
+    }
+    if cfg.data_integrity_alert_min_samples == 0 {
+        return Err(anyhow!("--data-integrity-alert-min-samples must be > 0"));
+    }
+    if cfg.data_integrity_alert_consecutive == 0 {
+        return Err(anyhow!("--data-integrity-alert-consecutive must be > 0"));
+    }
 
     Ok(cfg)
 }
@@ -600,6 +724,12 @@ fn print_help() {
            --risk-cooldown-ms <MS>       Risk rule: per-market cooldown window (default: 0)\n\
            --risk-circuit-breaker-rejections <N>\n\
                                          Risk rule: consecutive rejection threshold for circuit open (default: 5)\n\
+           --data-integrity-alert-rate <RATIO>\n\
+                                         Alert rule: integrity error ratio threshold in 1m window (default: 0.01)\n\
+           --data-integrity-alert-min-samples <N>\n\
+                                         Alert rule: minimum raw samples before ratio alert (default: 20)\n\
+           --data-integrity-alert-consecutive <N>\n\
+                                         Alert rule: consecutive integrity errors threshold (default: 3)\n\
            --output <PATH>               JSONL output path (default: data/events.jsonl)\n"
     );
 }
@@ -704,6 +834,9 @@ async fn main() -> Result<()> {
         risk_max_total_exposure = %cfg.risk_max_total_exposure,
         risk_cooldown_ms = cfg.risk_cooldown_ms,
         risk_circuit_breaker_rejections = cfg.risk_circuit_breaker_rejections,
+        data_integrity_alert_rate = cfg.data_integrity_alert_rate,
+        data_integrity_alert_min_samples = cfg.data_integrity_alert_min_samples,
+        data_integrity_alert_consecutive = cfg.data_integrity_alert_consecutive,
         ws_url = %cfg.market_ws_url,
         rest_url = %cfg.market_rest_url,
         output = %cfg.output_path,
@@ -736,8 +869,13 @@ async fn main() -> Result<()> {
         run_id: run_id.clone(),
     };
 
+    let data_integrity_alert_policy = DataIntegrityAlertPolicy {
+        error_rate: cfg.data_integrity_alert_rate,
+        min_samples: cfg.data_integrity_alert_min_samples,
+        consecutive_errors: cfg.data_integrity_alert_consecutive,
+    };
     let mut stats = RunStats::default();
-    let mut health = RuntimeHealth::new(domain::now_ms());
+    let mut health = RuntimeHealth::new(domain::now_ms(), data_integrity_alert_policy);
 
     ingestion.connect().await?;
 
@@ -772,6 +910,7 @@ async fn main() -> Result<()> {
                 continue;
             }
         };
+        health.mark_data_integrity_success();
         for market_event in market_events {
             stats.market_events += 1;
             health.record_market_event(domain::now_ms());
@@ -962,6 +1101,28 @@ mod tests {
         assert!(RunMode::DebugReplay.persist_execution_event(&ExecutionStatus::Cancelled));
         assert!(RunMode::DebugReplay.persist_execution_event(&ExecutionStatus::Rejected));
         assert!(RunMode::DebugReplay.persist_execution_event(&ExecutionStatus::Expired));
+    }
+
+    #[test]
+    fn data_integrity_alert_triggers_on_consecutive_errors() {
+        let policy = DataIntegrityAlertPolicy {
+            error_rate: 0.5,
+            min_samples: 100,
+            consecutive_errors: 3,
+        };
+        assert!(!should_raise_data_integrity_alert(10, 2, 2, policy));
+        assert!(should_raise_data_integrity_alert(10, 2, 3, policy));
+    }
+
+    #[test]
+    fn data_integrity_alert_rate_requires_min_samples() {
+        let policy = DataIntegrityAlertPolicy {
+            error_rate: 0.1,
+            min_samples: 20,
+            consecutive_errors: 5,
+        };
+        assert!(!should_raise_data_integrity_alert(10, 5, 1, policy));
+        assert!(should_raise_data_integrity_alert(20, 2, 1, policy));
     }
 
     #[test]

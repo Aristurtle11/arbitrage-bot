@@ -36,7 +36,7 @@ process_stages:
     name: MVP Observability Baseline
     status: done
     objective: 在不依赖控制台实时日志的前提下建立基础运行可观测性。
-    items: [AB-005]
+    items: [AB-005, AB-019]
     stage_exit_criteria:
       - Structured lifecycle logs and heartbeat are queryable
       - Local runbook and smoke checks are available
@@ -312,6 +312,25 @@ items:
     dod:
       - Script-level smoke check on sample event file
       - Documentation updated with command examples
+
+  - id: AB-019
+    title: Enforce strict required-field policy and integrity alert thresholds
+    priority: P0
+    status: done
+    type: reliability
+    dependencies: [AB-013, AB-005]
+    scope:
+      - Enforce message-shape required fields in normalizer (book/price-change/rest-snapshot)
+      - Reject unknown message shapes with explicit machine-readable error code
+      - Add runtime alert thresholds for data-integrity error ratio and consecutive failures
+    acceptance_criteria:
+      - Missing required fields are rejected with explicit `missing_*` schema codes
+      - Unknown event shape is rejected as `unknown_message_shape`
+      - Alert escalation triggers when ratio/consecutive thresholds are exceeded
+    dod:
+      - Unit tests cover required-field rejection and unknown shape rejection
+      - Unit tests cover threshold trigger logic
+      - cargo test --all
 
   - id: AB-014
     title: Add cloud observability baseline (near-live stage)

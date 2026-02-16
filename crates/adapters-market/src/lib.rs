@@ -787,6 +787,43 @@ where
 #[derive(Default)]
 pub struct SimpleEventNormalizer;
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum MessageShape {
+    WsBook,
+    WsPriceChange,
+    RestSnapshot,
+    MockBookLike,
+    Unknown,
+}
+
+impl MessageShape {
+    fn classify(raw: &OrderedRawMessage) -> Self {
+        let event_id = raw.event_id.as_str();
+        if event_id.starts_with("ws-book:") {
+            Self::WsBook
+        } else if event_id.starts_with("ws-price-change:") {
+            Self::WsPriceChange
+        } else if event_id.starts_with("rest-bootstrap-") || event_id.starts_with("rest-recovery-")
+        {
+            Self::RestSnapshot
+        } else if event_id.starts_with("mock-") {
+            Self::MockBookLike
+        } else {
+            Self::Unknown
+        }
+    }
+
+    fn as_str(self) -> &'static str {
+        match self {
+            Self::WsBook => "ws_book",
+            Self::WsPriceChange => "ws_price_change",
+            Self::RestSnapshot => "rest_snapshot",
+            Self::MockBookLike => "mock_book_like",
+            Self::Unknown => "unknown",
+        }
+    }
+}
+
 fn validate_price_field(field: &'static str, price: Decimal) -> Result<(), NormalizeError> {
     if price.is_sign_negative() {
         return Err(NormalizeError::schema(
@@ -885,6 +922,9 @@ fn validate_raw_market_message(raw: &OrderedRawMessage) -> Result<(), NormalizeE
         ));
     }
 
+    let message_shape = MessageShape::classify(raw);
+    validate_required_fields(raw, message_shape)?;
+
     if raw.best_bid.is_none()
         && raw.best_ask.is_none()
         && raw.last_trade.is_none()
@@ -980,6 +1020,89 @@ fn validate_raw_market_message(raw: &OrderedRawMessage) -> Result<(), NormalizeE
                 format!(
                     "ask_size {} does not match top ask size {}",
                     ask_size, top_ask.size
+                ),
+            ));
+        }
+    }
+
+    Ok(())
+}
+
+fn validate_required_fields(
+    raw: &OrderedRawMessage,
+    message_shape: MessageShape,
+) -> Result<(), NormalizeError> {
+    match message_shape {
+        MessageShape::WsBook | MessageShape::RestSnapshot | MessageShape::MockBookLike => {
+            if raw.best_bid.is_none() {
+                return Err(NormalizeError::schema(
+                    "missing_best_bid",
+                    format!("{} requires best_bid", message_shape.as_str()),
+                ));
+            }
+            if raw.best_ask.is_none() {
+                return Err(NormalizeError::schema(
+                    "missing_best_ask",
+                    format!("{} requires best_ask", message_shape.as_str()),
+                ));
+            }
+            if raw.bid_size.is_none() {
+                return Err(NormalizeError::schema(
+                    "missing_bid_size",
+                    format!("{} requires bid_size", message_shape.as_str()),
+                ));
+            }
+            if raw.ask_size.is_none() {
+                return Err(NormalizeError::schema(
+                    "missing_ask_size",
+                    format!("{} requires ask_size", message_shape.as_str()),
+                ));
+            }
+            if raw.book_bids.is_empty() {
+                return Err(NormalizeError::schema(
+                    "missing_book_bids",
+                    format!("{} requires non-empty book_bids", message_shape.as_str()),
+                ));
+            }
+            if raw.book_asks.is_empty() {
+                return Err(NormalizeError::schema(
+                    "missing_book_asks",
+                    format!("{} requires non-empty book_asks", message_shape.as_str()),
+                ));
+            }
+        }
+        MessageShape::WsPriceChange => {
+            if raw.last_trade.is_none() {
+                return Err(NormalizeError::schema(
+                    "missing_last_trade",
+                    "ws_price_change requires last_trade",
+                ));
+            }
+            if raw.best_bid.is_none() {
+                return Err(NormalizeError::schema(
+                    "missing_best_bid",
+                    "ws_price_change requires best_bid",
+                ));
+            }
+            if raw.best_ask.is_none() {
+                return Err(NormalizeError::schema(
+                    "missing_best_ask",
+                    "ws_price_change requires best_ask",
+                ));
+            }
+            if raw.bid_size.is_none() && raw.ask_size.is_none() {
+                return Err(NormalizeError::schema(
+                    "missing_side_size",
+                    "ws_price_change requires bid_size or ask_size",
+                ));
+            }
+        }
+        MessageShape::Unknown => {
+            return Err(NormalizeError::schema(
+                "unknown_message_shape",
+                format!(
+                    "event_id={} is not covered by required-field policy",
+                    raw.event_id
                 ),
             ));
         }
@@ -1222,7 +1345,7 @@ mod tests {
     fn normalizer_rejects_crossed_top_of_book() {
         let normalizer = SimpleEventNormalizer;
         let raw = RawMarketMessage {
-            event_id: "ev-1".to_string(),
+            event_id: "mock-1".to_string(),
             run_id: "run-1".to_string(),
             source: DataSource::Ws,
             market_id: "asset-1".to_string(),
@@ -1264,7 +1387,7 @@ mod tests {
         let normalizer = SimpleEventNormalizer;
         let input = vec![
             RawMarketMessage {
-                event_id: "ev-1".to_string(),
+                event_id: "mock-1".to_string(),
                 run_id: "run-1".to_string(),
                 source: DataSource::Ws,
                 market_id: "asset-1".to_string(),
@@ -1288,7 +1411,7 @@ mod tests {
                 ts_ingest_ms: 1_775_000_000_010,
             },
             RawMarketMessage {
-                event_id: "ev-2".to_string(),
+                event_id: "mock-2".to_string(),
                 run_id: "run-1".to_string(),
                 source: DataSource::Ws,
                 market_id: "asset-1".to_string(),
@@ -1332,5 +1455,79 @@ mod tests {
         let first = replay(&input);
         let second = replay(&input);
         assert_eq!(first, second);
+    }
+
+    #[test]
+    fn normalizer_rejects_ws_price_change_missing_required_field() {
+        let normalizer = SimpleEventNormalizer;
+        let raw = RawMarketMessage {
+            event_id: "ws-price-change:asset-1:hash:1:0".to_string(),
+            run_id: "run-1".to_string(),
+            source: DataSource::Ws,
+            market_id: "asset-1".to_string(),
+            outcome_id: None,
+            best_bid: Some(Decimal::new(50, 2)),
+            best_ask: None,
+            last_trade: Some(Decimal::new(50, 2)),
+            bid_size: Some(Decimal::new(10, 0)),
+            ask_size: None,
+            book_bids: Vec::new(),
+            book_asks: Vec::new(),
+            source_seq: None,
+            recovery_applied: false,
+            ts_event_ms: 1_775_000_000_000,
+            ts_ingest_ms: 1_775_000_000_001,
+        };
+
+        let err = normalizer
+            .normalize(
+                raw,
+                &NormalizeContext {
+                    run_id: "run-1".to_string(),
+                },
+            )
+            .expect_err("missing best_ask should be rejected");
+        assert_eq!(err.kind(), domain::DataIntegrityKind::Schema);
+        assert_eq!(err.code(), "missing_best_ask");
+    }
+
+    #[test]
+    fn normalizer_rejects_unknown_message_shape() {
+        let normalizer = SimpleEventNormalizer;
+        let raw = RawMarketMessage {
+            event_id: "custom-event".to_string(),
+            run_id: "run-1".to_string(),
+            source: DataSource::Ws,
+            market_id: "asset-1".to_string(),
+            outcome_id: None,
+            best_bid: Some(Decimal::new(50, 2)),
+            best_ask: Some(Decimal::new(51, 2)),
+            last_trade: Some(Decimal::new(505, 3)),
+            bid_size: Some(Decimal::new(10, 0)),
+            ask_size: Some(Decimal::new(10, 0)),
+            book_bids: vec![OrderBookLevel {
+                price: Decimal::new(50, 2),
+                size: Decimal::new(10, 0),
+            }],
+            book_asks: vec![OrderBookLevel {
+                price: Decimal::new(51, 2),
+                size: Decimal::new(10, 0),
+            }],
+            source_seq: None,
+            recovery_applied: false,
+            ts_event_ms: 1_775_000_000_000,
+            ts_ingest_ms: 1_775_000_000_001,
+        };
+
+        let err = normalizer
+            .normalize(
+                raw,
+                &NormalizeContext {
+                    run_id: "run-1".to_string(),
+                },
+            )
+            .expect_err("unknown message shape must be rejected");
+        assert_eq!(err.kind(), domain::DataIntegrityKind::Schema);
+        assert_eq!(err.code(), "unknown_message_shape");
     }
 }

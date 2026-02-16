@@ -76,6 +76,7 @@ pub trait EventStore {
 - C7: `SnapshotClient.fetch_snapshot` 返回值 MUST 包含全量订单簿层级（`book_bids/book_asks`）与买一卖一字段。
 - C8: Strategy 输入流 SHOULD 经过 `MarketStateStore` 补全，使增量事件可回退到最近快照状态。
 - C9: `ExecutionEngine.on_opportunity` 调用前 MUST 经过 `RiskGuard`，拒绝分支 MUST 产出机器可读 `RISK_*` 原因码并可持久化回放。
+- C10: `EventNormalizer` MUST 执行消息形态必填字段校验：`ws_book/rest_snapshot/mock_book_like` 需完整 top-of-book 与 depth；`ws_price_change` 需 price + side size + top-of-book；未知形态 MUST 拒绝并返回 `unknown_message_shape`。
 
 ## 5. Timeout and Retry Baseline
 | Interface | Timeout | Retry |

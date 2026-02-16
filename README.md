@@ -131,6 +131,7 @@ scripts/check-app-boundary.sh
 - Slug helper: `--market-slug` 可自动解析 market 的全部 outcome token ids
 - Strategy plugins: `--strategies` 可按 ID 启用策略（当前内置 `book_edge_v1`，并兼容 `placeholder_v1` 作为别名）
 - Runtime profile: `--run-mode low-latency|debug-replay`（默认 `low-latency`；调试/回放时用 `debug-replay`）
+- Data integrity alerts: 支持 `--data-integrity-alert-rate`、`--data-integrity-alert-min-samples`、`--data-integrity-alert-consecutive` 阈值配置；超阈值触发 `data_integrity_alert_threshold_exceeded`
 - Risk guard (AB-016): 执行前强制校验 `--risk-max-order-size`、`--risk-max-total-exposure`、`--risk-cooldown-ms`、`--risk-circuit-breaker-rejections`，拒绝时写入 `RISK_*` 错误码
 - Paper execution: 采用 book-driven 模拟，基于 `OpportunityEvent.inputs` 产出 `accepted -> partial_fill -> (filled/cancelled/expired)` 等确定性执行时间线
 - Data gate: `verify-data-gate.sh` 可一键执行 AB-013 核心校验

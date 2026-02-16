@@ -49,6 +49,7 @@ MVP 以结构化日志为核心，指标为最小集合。
 - `paper_order_updated`
 - `event_persisted`
 - `data_integrity_error`
+- `data_integrity_alert_threshold_exceeded`
 - `execution_failed`
 - `degraded_mode_entered`
 - `degraded_mode_exited`
@@ -71,9 +72,19 @@ MVP 以结构化日志为核心，指标为最小集合。
 - 心跳日志：每 `heartbeat_interval_ms` 输出一次 `process_heartbeat`。
 - 心跳 MUST 包含：
   - 最近 1 分钟事件吞吐（`raw_messages_1m`、`market_events_1m`）
+  - 最近 1 分钟数据质量（`data_integrity_errors_1m`、`data_integrity_error_rate_1m`）
+  - 连续数据质量失败计数（`consecutive_data_integrity_errors`）
   - 风控拒单累计计数（`risk_rejections`）
   - 当前 degraded 状态（`degraded_mode`）
   - 队列积压长度（`pipeline_backlog`）
+
+## 6.1 Data Integrity Alert Threshold
+- MUST 对每条 `data_integrity_error` 记录结构化告警日志（字段含 `error_code`）。
+- MUST 支持阈值升级事件 `data_integrity_alert_threshold_exceeded`，至少覆盖：
+  - 1 分钟错误率阈值（`data_integrity_alert_rate`）
+  - 连续错误阈值（`data_integrity_alert_consecutive`）
+  - 比例告警最小样本数（`data_integrity_alert_min_samples`）
+- 阈值触发后 MAY 进入 `degraded_mode`，并持续输出 heartbeat 供外部监控采集。
 
 ## 7. MVP Smoke Validation
 - MUST 提供本地一键 smoke 校验命令：`scripts/verify-mvp-smoke.sh`。

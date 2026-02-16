@@ -62,6 +62,9 @@ path = "data/events.jsonl"
 [observability]
 emit_json_logs = true
 heartbeat_interval_ms = 5000
+data_integrity_alert_rate = 0.01
+data_integrity_alert_min_samples = 20
+data_integrity_alert_consecutive = 3
 ```
 
 ## 4. ENV Mapping
@@ -81,6 +84,11 @@ heartbeat_interval_ms = 5000
 | `ARB_RISK_CIRCUIT_BREAKER_REJECTIONS` | `risk.circuit_breaker_rejections` | NO | YES |
 | `ARB_STORAGE_PATH` | `storage.path` | NO | YES |
 
+当前 `app` 运行时以 CLI 参数生效，关键映射如下：
+- `--data-integrity-alert-rate` -> `observability.data_integrity_alert_rate`
+- `--data-integrity-alert-min-samples` -> `observability.data_integrity_alert_min_samples`
+- `--data-integrity-alert-consecutive` -> `observability.data_integrity_alert_consecutive`
+
 ## 5. Validation Rules
 - V1: `runtime.mode` 在 MVP MUST 等于 `paper`。
 - V2: `runtime.run_mode` MUST 在 `low-latency|debug-replay` 中。
@@ -96,6 +104,9 @@ heartbeat_interval_ms = 5000
 - V12: `risk.cooldown_ms >= 0`。
 - V13: `risk.circuit_breaker_rejections >= 1`。
 - V14: `low-latency` 模式 SHOULD 仅持久化终态执行事件；`debug-replay` 模式 SHOULD 持久化全链路事件用于回放。
+- V15: `observability.data_integrity_alert_rate` MUST 在 `(0, 1]`。
+- V16: `observability.data_integrity_alert_min_samples > 0`。
+- V17: `observability.data_integrity_alert_consecutive >= 1`。
 
 ## 6. Secret Policy
 - MVP SHOULD 不引入真实交易密钥。

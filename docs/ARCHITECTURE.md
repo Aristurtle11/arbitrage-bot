@@ -81,6 +81,7 @@ MVP 的重点是可追踪、可测试、可扩展，不是策略收益最大化�
 - WS 断线: 进入 reconnect backoff；恢复后触发 REST 补全窗口。
 - REST 超时: 按可重试策略重试；超过阈值后标记降级运行。
 - 数据异常: 丢弃非法事件并记录 `data_integrity_error`。
+- 数据异常升级: 当 1 分钟完整性错误率或连续错误数超过阈值时，MUST 触发 `data_integrity_alert_threshold_exceeded`，并可进入 `degraded_mode`。
 - 风控拒单: 触发 `risk_order_rejected` 并落盘 `ExecutionEvent(status=rejected,error_code=RISK_*)`。
 - 存储异常: 触发 `execution_persist_failed`，根据级别选择重试或中止。
 

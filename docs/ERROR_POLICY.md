@@ -45,6 +45,9 @@
 | --- | --- | --- | --- | --- |
 | `StrategyError` | `STRATEGY_INVALID_INPUT` | S1 | 0 | 丢弃事件，继续主流程 |
 | `StrategyError` | `STRATEGY_PANIC_GUARD` | S2 | 0 | 隔离该策略实例并告警 |
+| `DataIntegrityError` | `missing_*` | S1 | 0 | 丢弃消息并记录缺失字段告警 |
+| `DataIntegrityError` | `unknown_message_shape` | S2 | 0 | 丢弃消息并触发完整性升级告警 |
+| `DataIntegrityError` | `invalid_ts_event_ms` | S2 | 0 | 丢弃消息并触发完整性升级告警 |
 | `RiskLimitError` | `RISK_INVALID_ORDER_SIZE` | S1 | 0 | 拒绝订单并记录 |
 | `RiskLimitError` | `RISK_MAX_ORDER_SIZE` | S1 | 0 | 拒绝订单并记录 |
 | `RiskLimitError` | `RISK_MAX_TOTAL_EXPOSURE` | S1 | 0 | 拒绝订单并记录 |

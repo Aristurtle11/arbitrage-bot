@@ -148,6 +148,7 @@
 - I4: 任意事件 MUST 具备可追踪 ID 与时间戳。
 - I5: 所有金额和价格 MUST 使用 Decimal，禁止 float 直接持久化。
 - I6: `StoredEvent.idempotency_key` MUST 在同一 `event_type` 下唯一。
+- I7: `RawMarketMessage` MUST 满足消息形态必填字段：`ws_book/rest_snapshot/mock_book_like` 需 `best_bid/best_ask/bid_size/ask_size/book_bids/book_asks`；`ws_price_change` 需 `last_trade` 且至少一侧 `side size`，并具备 `best_bid/best_ask`。
 
 ## 6. State Machine (Paper Execution)
 ```text
