@@ -50,6 +50,7 @@ const DEFAULT_SCAN_MIN_EDGE_BPS: i64 = -20;
 const DEFAULT_SCAN_CANDIDATE_POOL_SIZE: usize = 20;
 const DEFAULT_SCAN_SWITCH_MIN_IMPROVEMENT_BPS: i64 = 2;
 const DEFAULT_SCAN_REQUEST_TIMEOUT_MS: u64 = 3_000;
+const SHORT_CYCLE_WINDOW_MS: i64 = 60 * 60 * 1_000;
 const CLOSEOUT_WINDOW_MS: i64 = 2 * 60 * 60 * 1_000;
 const CLOSEOUT_SCAN_MAX_PAGES: usize = 20;
 const CLOSEOUT_SCAN_WORKER_CAP: usize = 8;
@@ -213,7 +214,7 @@ impl Default for AppConfig {
     }
 }
 
-#[derive(Debug, Deserialize)]
+#[derive(Debug, Deserialize, Clone)]
 struct GammaMarketRecord {
     #[serde(default)]
     id: Option<Value>,
@@ -302,7 +303,22 @@ struct ActiveMarketSelection {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum AutoScanMode {
     ComplementArb,
+    ComplementArbMid,
+    ComplementArb5m,
     CloseoutProb,
+}
+
+impl AutoScanMode {
+    fn is_complement(self) -> bool {
+        matches!(
+            self,
+            Self::ComplementArb | Self::ComplementArbMid | Self::ComplementArb5m
+        )
+    }
+
+    fn is_short_cycle_complement(self) -> bool {
+        matches!(self, Self::ComplementArbMid | Self::ComplementArb5m)
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -2323,27 +2339,48 @@ async fn build_strategy_build_options(cfg: &AppConfig) -> Result<StrategyBuildOp
 }
 
 fn detect_auto_scan_mode(strategies: &[String]) -> Result<AutoScanMode> {
-    let has_complement = strategies
+    let has_complement_legacy = strategies
         .iter()
         .any(|strategy_id| strategy_id.trim() == "complement_arb_v1");
+    let has_complement_mid = strategies
+        .iter()
+        .any(|strategy_id| strategy_id.trim() == "complement_arb_mid_v1");
+    let has_complement_5m = strategies
+        .iter()
+        .any(|strategy_id| strategy_id.trim() == "complement_arb_5m_v1");
     let has_closeout = strategies
         .iter()
         .any(|strategy_id| strategy_id.trim() == "closeout_prob_v1");
 
-    if has_complement && has_closeout {
+    let auto_strategy_count = [
+        has_complement_legacy,
+        has_complement_mid,
+        has_complement_5m,
+        has_closeout,
+    ]
+    .into_iter()
+    .filter(|enabled| *enabled)
+    .count();
+    if auto_strategy_count > 1 {
         return Err(anyhow!(
-            "market-select-mode auto supports only one of complement_arb_v1 or closeout_prob_v1"
+            "market-select-mode auto supports only one of complement_arb_v1, complement_arb_mid_v1, complement_arb_5m_v1, closeout_prob_v1"
         ));
     }
     if has_closeout {
         return Ok(AutoScanMode::CloseoutProb);
     }
-    if has_complement {
+    if has_complement_mid {
+        return Ok(AutoScanMode::ComplementArbMid);
+    }
+    if has_complement_5m {
+        return Ok(AutoScanMode::ComplementArb5m);
+    }
+    if has_complement_legacy {
         return Ok(AutoScanMode::ComplementArb);
     }
 
     Err(anyhow!(
-        "market-select-mode auto requires strategy complement_arb_v1 or closeout_prob_v1"
+        "market-select-mode auto requires strategy complement_arb_v1, complement_arb_mid_v1, complement_arb_5m_v1, or closeout_prob_v1"
     ))
 }
 
@@ -2374,6 +2411,28 @@ fn build_market_scan_query(
                 cfg.scan_market_limit
             ),
         )),
+        AutoScanMode::ComplementArbMid | AutoScanMode::ComplementArb5m => {
+            let end_ms = now_ms
+                .checked_add(SHORT_CYCLE_WINDOW_MS)
+                .ok_or_else(|| anyhow!("short-cycle window overflow for scan query"))?;
+            let start_iso = format_utc_timestamp_ms(now_ms)
+                .ok_or_else(|| anyhow!("failed to format short-cycle scan start timestamp"))?;
+            let end_iso = format_utc_timestamp_ms(end_ms)
+                .ok_or_else(|| anyhow!("failed to format short-cycle scan end timestamp"))?;
+
+            query.push(("acceptingOrders", "true".to_string()));
+            query.push(("order", "endDate".to_string()));
+            query.push(("end_date_min", start_iso.clone()));
+            query.push(("end_date_max", end_iso.clone()));
+
+            Ok((
+                query,
+                format!(
+                    "market-scan(active=true,closed=false,acceptingOrders=true,order=endDate,end_date_min={start_iso},end_date_max={end_iso},limit={})",
+                    cfg.scan_market_limit
+                ),
+            ))
+        }
         AutoScanMode::CloseoutProb => {
             let end_ms = now_ms
                 .checked_add(CLOSEOUT_WINDOW_MS)
@@ -2419,6 +2478,65 @@ fn append_event_texts(value: Option<&Value>, out: &mut Vec<String>) {
                 }
             }
         }
+    }
+}
+
+fn normalize_market_recurrence(raw: &str) -> String {
+    let normalized = raw.trim().to_ascii_lowercase();
+    match normalized.as_str() {
+        "1h" | "60m" => "hourly".to_string(),
+        _ => normalized,
+    }
+}
+
+fn parse_market_recurrence(record: &GammaMarketRecord) -> Option<String> {
+    let events = record.events.as_ref()?.as_array()?;
+    for event in events {
+        if let Some(recurrence) = parse_optional_string_field(event.get("recurrence")) {
+            return Some(normalize_market_recurrence(&recurrence));
+        }
+        let Some(series) = event.get("series").and_then(Value::as_array) else {
+            continue;
+        };
+        for item in series {
+            if let Some(recurrence) = parse_optional_string_field(item.get("recurrence")) {
+                return Some(normalize_market_recurrence(&recurrence));
+            }
+        }
+    }
+    None
+}
+
+fn infer_market_recurrence(slug: &str, question: &str) -> Option<String> {
+    let text = format!(
+        "{} {}",
+        slug.trim().to_ascii_lowercase(),
+        question.trim().to_ascii_lowercase()
+    );
+    if text.contains("5m") || text.contains("5-minute") || text.contains("5 minute") {
+        return Some("5m".to_string());
+    }
+    if text.contains("15m") || text.contains("15-minute") || text.contains("15 minute") {
+        return Some("15m".to_string());
+    }
+    if text.contains("hourly")
+        || text.contains("1h")
+        || text.contains("1-hour")
+        || text.contains("1 hour")
+    {
+        return Some("hourly".to_string());
+    }
+    None
+}
+
+fn recurrence_matches_mode(mode: AutoScanMode, recurrence: Option<&str>) -> bool {
+    match mode {
+        AutoScanMode::ComplementArb => true,
+        AutoScanMode::ComplementArbMid => {
+            matches!(recurrence, Some("15m") | Some("hourly"))
+        }
+        AutoScanMode::ComplementArb5m => matches!(recurrence, Some("5m")),
+        AutoScanMode::CloseoutProb => true,
     }
 }
 
@@ -2521,6 +2639,11 @@ fn parse_scan_seed(record: &GammaMarketRecord, mode: AutoScanMode) -> Option<Sca
     if matches!(mode, AutoScanMode::CloseoutProb)
         && should_exclude_closeout_seed(record, slug, &question)
     {
+        return None;
+    }
+    let recurrence =
+        parse_market_recurrence(record).or_else(|| infer_market_recurrence(slug, &question));
+    if !recurrence_matches_mode(mode, recurrence.as_deref()) {
         return None;
     }
 
@@ -2749,7 +2872,9 @@ async fn evaluate_scan_seed(
     let ask_leg_a = leg_a_book.best_ask;
     let ask_leg_b = leg_b_book.best_ask;
     let (implied_cost, edge_bps, dominant_token_id, dominant_prob, time_to_end_ms) = match mode {
-        AutoScanMode::ComplementArb => {
+        AutoScanMode::ComplementArb
+        | AutoScanMode::ComplementArbMid
+        | AutoScanMode::ComplementArb5m => {
             let implied_cost = ask_leg_a + ask_leg_b;
             let edge_bps = edge_bps_from_implied_cost(implied_cost);
             (implied_cost, edge_bps, None, None, None)
@@ -2821,7 +2946,8 @@ async fn scan_candidates(cfg: &AppConfig, mode: AutoScanMode) -> Result<Compleme
     let gamma_timeout_ms = (cfg.scan_request_timeout_ms.saturating_mul(4)).max(10_000);
     let now_ms = domain::now_ms();
     let (query, query_context) = build_market_scan_query(cfg, mode, now_ms)?;
-    let records = if matches!(mode, AutoScanMode::CloseoutProb) {
+    let records = if matches!(mode, AutoScanMode::CloseoutProb) || mode.is_short_cycle_complement()
+    {
         fetch_gamma_market_records_paginated(
             &client,
             &query,
@@ -2851,7 +2977,7 @@ async fn scan_candidates(cfg: &AppConfig, mode: AutoScanMode) -> Result<Compleme
     let mut seen_pairs: HashSet<(String, String)> = HashSet::new();
     seeds.retain(|seed| seen_pairs.insert((seed.token_leg_a.clone(), seed.token_leg_b.clone())));
     seeds.sort_by(|a, b| b.volume_24h.total_cmp(&a.volume_24h));
-    if matches!(mode, AutoScanMode::ComplementArb) {
+    if mode.is_complement() {
         seeds.truncate(cfg.scan_top_volume);
     }
 
@@ -2868,7 +2994,9 @@ async fn scan_candidates(cfg: &AppConfig, mode: AutoScanMode) -> Result<Compleme
     let mut join_set = JoinSet::new();
     let worker_limit = match mode {
         AutoScanMode::CloseoutProb => cfg.scan_max_workers.clamp(1, CLOSEOUT_SCAN_WORKER_CAP),
-        AutoScanMode::ComplementArb => cfg.scan_max_workers.max(1),
+        AutoScanMode::ComplementArb
+        | AutoScanMode::ComplementArbMid
+        | AutoScanMode::ComplementArb5m => cfg.scan_max_workers.max(1),
     };
     let mut in_flight = 0usize;
     let mut seed_iter = seeds.into_iter();
@@ -3555,8 +3683,8 @@ fn print_help() {
            --market-select-mode <manual|auto>\n\
                                          Market selection mode (default: manual)\n\
            --market-ids <id1,id2>        Subscribed token/market ids\n\
-           --strategies <s1,s2>          Enabled strategy plugins (book_edge_v1|complement_arb_v1|closeout_prob_v1; default: book_edge_v1)\n\
-                                        Note: auto mode requires exactly one of complement_arb_v1 or closeout_prob_v1\n\
+           --strategies <s1,s2>          Enabled strategy plugins (book_edge_v1|complement_arb_v1|complement_arb_mid_v1|complement_arb_5m_v1|closeout_prob_v1; default: book_edge_v1)\n\
+                                        Note: auto mode requires exactly one of complement_arb_v1/complement_arb_mid_v1/complement_arb_5m_v1/closeout_prob_v1\n\
            --market-slug <slug>          Resolve slug to all outcome token ids (polymarket)\n\
            --ws-url <URL>                Market websocket url\n\
            --rest-url <URL>              REST snapshot base url\n\
@@ -4269,6 +4397,18 @@ mod tests {
     use super::*;
     use domain::{DataSource, EventType, ExecutionStatus, MarketEvent, ReplayQuery};
 
+    fn series_events_with_recurrence(recurrence: &str) -> Option<Value> {
+        Some(serde_json::json!([
+            {
+                "series": [
+                    {
+                        "recurrence": recurrence
+                    }
+                ]
+            }
+        ]))
+    }
+
     #[test]
     fn low_latency_persists_terminal_execution_only() {
         assert!(!RunMode::LowLatency.persist_execution_event(&ExecutionStatus::Accepted));
@@ -4597,6 +4737,62 @@ mod tests {
     }
 
     #[test]
+    fn parse_scan_seed_complement_mid_accepts_15m_and_hourly_only() {
+        let base = GammaMarketRecord {
+            id: None,
+            slug: Some(serde_json::json!("btc-up-or-down")),
+            question: Some(serde_json::json!("BTC Up or Down")),
+            description: None,
+            outcomes: Some(serde_json::json!("[\"Yes\",\"No\"]")),
+            clob_token_ids: Some(serde_json::json!("[\"id-a\",\"id-b\"]")),
+            events: series_events_with_recurrence("15m"),
+            end_date: None,
+            accepting_orders: Some(serde_json::json!(true)),
+            closed: Some(serde_json::json!(false)),
+            volume_24h: Some(serde_json::json!("77.0")),
+        };
+
+        assert!(parse_scan_seed(&base, AutoScanMode::ComplementArbMid).is_some());
+
+        let hourly = GammaMarketRecord {
+            events: series_events_with_recurrence("hourly"),
+            ..base.clone()
+        };
+        assert!(parse_scan_seed(&hourly, AutoScanMode::ComplementArbMid).is_some());
+
+        let five_min = GammaMarketRecord {
+            events: series_events_with_recurrence("5m"),
+            ..base
+        };
+        assert!(parse_scan_seed(&five_min, AutoScanMode::ComplementArbMid).is_none());
+    }
+
+    #[test]
+    fn parse_scan_seed_complement_5m_accepts_only_5m() {
+        let base = GammaMarketRecord {
+            id: None,
+            slug: Some(serde_json::json!("btc-up-or-down")),
+            question: Some(serde_json::json!("BTC Up or Down")),
+            description: None,
+            outcomes: Some(serde_json::json!("[\"Yes\",\"No\"]")),
+            clob_token_ids: Some(serde_json::json!("[\"id-a\",\"id-b\"]")),
+            events: series_events_with_recurrence("5m"),
+            end_date: None,
+            accepting_orders: Some(serde_json::json!(true)),
+            closed: Some(serde_json::json!(false)),
+            volume_24h: Some(serde_json::json!("77.0")),
+        };
+
+        assert!(parse_scan_seed(&base, AutoScanMode::ComplementArb5m).is_some());
+
+        let fifteen_min = GammaMarketRecord {
+            events: series_events_with_recurrence("15m"),
+            ..base
+        };
+        assert!(parse_scan_seed(&fifteen_min, AutoScanMode::ComplementArb5m).is_none());
+    }
+
+    #[test]
     fn parse_utc_timestamp_ms_supports_seconds_and_millis() {
         assert_eq!(
             parse_utc_timestamp_ms("2026-02-16T15:00:00Z"),
@@ -4678,6 +4874,43 @@ mod tests {
     }
 
     #[test]
+    fn build_market_scan_query_uses_short_window_filters_for_split_complement() {
+        let cfg = AppConfig::default();
+        let now_ms = 1_771_250_123_456_i64;
+        let (query, context) =
+            build_market_scan_query(&cfg, AutoScanMode::ComplementArbMid, now_ms)
+                .expect("split complement query should build");
+        let query_map: HashMap<&str, String> = query.into_iter().collect();
+
+        assert_eq!(query_map.get("active").map(String::as_str), Some("true"));
+        assert_eq!(query_map.get("closed").map(String::as_str), Some("false"));
+        assert_eq!(
+            query_map.get("acceptingOrders").map(String::as_str),
+            Some("true")
+        );
+        assert_eq!(query_map.get("order").map(String::as_str), Some("endDate"));
+        assert!(query_map.contains_key("end_date_min"));
+        assert!(query_map.contains_key("end_date_max"));
+
+        let start_ms = parse_utc_timestamp_ms(
+            query_map
+                .get("end_date_min")
+                .expect("end_date_min must exist"),
+        )
+        .expect("end_date_min must be parseable");
+        let end_ms = parse_utc_timestamp_ms(
+            query_map
+                .get("end_date_max")
+                .expect("end_date_max must exist"),
+        )
+        .expect("end_date_max must be parseable");
+        assert_eq!(start_ms, now_ms);
+        assert_eq!(end_ms - start_ms, SHORT_CYCLE_WINDOW_MS);
+        assert!(context.contains("end_date_min="));
+        assert!(context.contains("end_date_max="));
+    }
+
+    #[test]
     fn detect_auto_scan_mode_selects_closeout() {
         let mode = detect_auto_scan_mode(&["closeout_prob_v1".to_string()])
             .expect("closeout mode should be detected");
@@ -4692,12 +4925,36 @@ mod tests {
     }
 
     #[test]
+    fn detect_auto_scan_mode_selects_split_complement_mid() {
+        let mode = detect_auto_scan_mode(&["complement_arb_mid_v1".to_string()])
+            .expect("complement mid mode should be detected");
+        assert_eq!(mode, AutoScanMode::ComplementArbMid);
+    }
+
+    #[test]
+    fn detect_auto_scan_mode_selects_split_complement_5m() {
+        let mode = detect_auto_scan_mode(&["complement_arb_5m_v1".to_string()])
+            .expect("complement 5m mode should be detected");
+        assert_eq!(mode, AutoScanMode::ComplementArb5m);
+    }
+
+    #[test]
     fn detect_auto_scan_mode_rejects_ambiguous_mix() {
         let err = detect_auto_scan_mode(&[
             "closeout_prob_v1".to_string(),
             "complement_arb_v1".to_string(),
         ])
         .expect_err("mixed auto strategies should be rejected");
+        assert!(err.to_string().contains("supports only one"));
+    }
+
+    #[test]
+    fn detect_auto_scan_mode_rejects_multiple_complement_modes() {
+        let err = detect_auto_scan_mode(&[
+            "complement_arb_mid_v1".to_string(),
+            "complement_arb_5m_v1".to_string(),
+        ])
+        .expect_err("multiple complement auto strategies should be rejected");
         assert!(err.to_string().contains("supports only one"));
     }
 

@@ -44,7 +44,7 @@ ws_reconnect_max_ms = 30000
 
 [scan]
 market_limit = 500
-top_volume = 120                # complement 模式按 volume 取前 N；closeout 模式扫描 2h 窗口全量集合
+top_volume = 120                # complement 模式按 volume 取前 N（含 complement_arb_v1/complement_arb_mid_v1/complement_arb_5m_v1）；closeout 模式扫描 2h 窗口全量集合
 max_workers = 16
 interval_ms = 15000
 min_edge_bps = -20
@@ -53,7 +53,7 @@ switch_min_improvement_bps = 2
 request_timeout_ms = 3000
 
 [strategy]
-enabled = ["book_edge_v1"]         # book_edge_v1 | complement_arb_v1 | closeout_prob_v1 | placeholder_v1(alias)
+enabled = ["book_edge_v1"]         # book_edge_v1 | complement_arb_v1 | complement_arb_mid_v1 | complement_arb_5m_v1 | closeout_prob_v1 | placeholder_v1(alias)
 min_edge_bps = 5
 
 [execution.paper]
@@ -140,7 +140,7 @@ data_integrity_alert_consecutive = 3
 - V15: `observability.data_integrity_alert_rate` MUST 在 `(0, 1]`。
 - V16: `observability.data_integrity_alert_min_samples > 0`。
 - V17: `observability.data_integrity_alert_consecutive >= 1`。
-- V18: 当 `strategy.enabled` 包含 `complement_arb_v1` 时，`market.subscribe_market_ids` MUST 至少包含 2 个市场 ID（成对市场）。
+- V18: 当 `strategy.enabled` 包含 `complement_arb_v1`/`complement_arb_mid_v1`/`complement_arb_5m_v1` 时，`market.subscribe_market_ids` MUST 至少包含 2 个市场 ID（成对市场）。
 - V19: `market.select_mode` MUST 在 `manual|auto` 中。
 - V20: `market.select_mode=auto` MUST 仅在 `market.source=polymarket` 下启用，且不接受手工 `subscribe_market_ids/market_slug` 输入。
 - V21: `scan.market_limit/top_volume/max_workers/interval_ms/candidate_pool_size/request_timeout_ms` MUST `> 0`。
@@ -148,7 +148,8 @@ data_integrity_alert_consecutive = 3
 - V23: 当 `strategy.enabled` 包含 `closeout_prob_v1` 时，`market.source` MUST 为 `polymarket`。
 - V24: 当 `strategy.enabled` 包含 `closeout_prob_v1` 且 `market.select_mode=manual` 时，`market.subscribe_market_ids` MUST 至少包含 2 个 token id（YES/NO 成对腿）。
 - V25: 当 `strategy.enabled` 包含 `closeout_prob_v1` 时，运行前 MUST 可为每个 active token id 解析有效 `endDate`（UTC 时间戳）用于 `time_to_end<=2h` 约束。
-- V26: 当 `market.select_mode=auto` 时，`strategy.enabled` MUST 包含且仅能包含一个自动选盘主策略：`complement_arb_v1` 或 `closeout_prob_v1`（不可同时启用两者）。
+- V26: 当 `market.select_mode=auto` 时，`strategy.enabled` MUST 包含且仅能包含一个自动选盘主策略：`complement_arb_v1`、`complement_arb_mid_v1`、`complement_arb_5m_v1` 或 `closeout_prob_v1`（不可同时启用多种 auto 主策略）。
+- V29: 当 `market.select_mode=auto` 且策略为 `complement_arb_mid_v1` 或 `complement_arb_5m_v1` 时，候选扫描 MUST 仅覆盖 `endDate` 位于未来 1 小时窗口的可下单市场，并分别执行 recurrence 过滤（`mid: 15m|hourly`，`5m: 5m`）。
 - V27: `risk.initial_capital > 0`。
 - V28: `risk.market_reentry_lock_ms >= 0`。
 

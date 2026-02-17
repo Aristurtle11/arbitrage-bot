@@ -76,7 +76,7 @@ MVP 的重点是可追踪、可测试、可扩展，不是策略收益最大化�
 | MarketState Store | 聚合快照与增量消息，维护最新盘口状态 | `MarketEvent` | Hydrated `MarketEvent` |
 | Candidate Pool Scanner | 在 auto 模式按策略语义并发扫描活跃市场，维护候选排序与切换建议（互补套利或尾盘高胜率） | Gamma market list + CLOB `/book` | `ActiveMarketSelection` update |
 | Closeout Position Monitor | 在 closeout 策略下维护“已成交”仓位集合，独立轮询持仓腿与对冲腿 `/book`，在 `p>=0.99` 或到期时发出 sell 机会 | Buy fill execution outcome + CLOB `/book` | `OpportunityEvent(side=sell)` |
-| Strategy Engine | 运行策略接口并生成机会事件（`book_edge_v1` / `complement_arb_v1` / `closeout_prob_v1`） | Hydrated `MarketEvent` | `OpportunityEvent` |
+| Strategy Engine | 运行策略接口并生成机会事件（`book_edge_v1` / `complement_arb_v1` / `complement_arb_mid_v1` / `complement_arb_5m_v1` / `closeout_prob_v1`） | Hydrated `MarketEvent` | `OpportunityEvent` |
 | Risk Guard | 执行前风险裁决（单笔上限、总敞口、冷却、重入锁、熔断、余额校验；bundle 场景含 leg-level + bundle-level 校验），并维护 paper 资金池买入扣减/卖出回款 | `OpportunityEvent` + runtime risk config | allow/reject decision + reason code |
 | Paper Execution Engine | 基于盘口输入的模拟订单状态机（含 partial/timeout/cancel；支持 `signal.bundle_legs` 多腿 bundle） | `OpportunityEvent` | `ExecutionEvent` |
 | Event Store | 持久化事件与回放索引 | Domain events | Query / replay stream |
@@ -91,9 +91,9 @@ MVP 的重点是可追踪、可测试、可扩展，不是策略收益最大化�
   - `debug-replay`：保留 market/opportunity/execution 全链路事件，支持完整回放与定位。
 - 市场选择分层：
   - `manual`（默认）：使用 `--market-ids` 或 `--market-slug` 固定订阅。
-- `auto`：在 app 内启用候选池扫描循环（bounded workers）；`complement_arb_v1` 走 implied-cost pair 扫描，`closeout_prob_v1` 走 2h closeout + dominant probability（`0.8 <= p < 0.98`）扫描（分页拉取并覆盖 2h 窗口全量候选，`/book` 请求带重试退避），并默认排除 Crypto/股票相关竞猜市场，再根据 edge improvement 动态切换 active pair。
+- `auto`：在 app 内启用候选池扫描循环（bounded workers）；`complement_arb_v1` 走 implied-cost pair 扫描；`complement_arb_mid_v1` 聚焦未来 1 小时内 `15m|hourly` 市场；`complement_arb_5m_v1` 聚焦未来 1 小时内 `5m` 市场；`closeout_prob_v1` 走 2h closeout + dominant probability（`0.8 <= p < 0.98`）扫描（分页拉取并覆盖窗口全量候选，`/book` 请求带重试退避），并默认排除 Crypto/股票相关竞猜市场，再根据 edge improvement 动态切换 active pair。
 - `closeout_prob_v1` 市场边界：无论 manual 还是 auto，策略初始化阶段 MUST 排除 Crypto/股票相关竞猜市场，不得进入尾盘机会检测链路。
-- 当前套利策略基线：`complement_arb_v1` 可在成对市场上识别 implied cost 互补机会；`closeout_prob_v1` 可在 `time_to_end<=2h` 且 dominant leg implied probability 位于 `(0.8, 0.98)` 时生成单腿高胜率机会（按 `p_est=1` 扣费后正边际约束）；closeout 提前止盈卖出由 app 内独立 `Closeout Position Monitor` 基于“真实成交仓位”触发（`p>=0.99` 或到期强平），避免因 active pair 切换丢失止盈观察；执行层已支持单腿与多腿 paper 事件时间线回放。
+- 当前套利策略基线：`complement_arb_v1` 可在成对市场上识别 implied cost 互补机会（兼容 legacy 全域扫描）；`complement_arb_mid_v1` 与 `complement_arb_5m_v1` 在 auto 模式下分别聚焦 `15m|hourly` 与 `5m` 短周期候选池；`closeout_prob_v1` 可在 `time_to_end<=2h` 且 dominant leg implied probability 位于 `(0.8, 0.98)` 时生成单腿高胜率机会（按 `p_est=1` 扣费后正边际约束）；closeout 提前止盈卖出由 app 内独立 `Closeout Position Monitor` 基于“真实成交仓位”触发（`p>=0.99` 或到期强平），避免因 active pair 切换丢失止盈观察；执行层已支持单腿与多腿 paper 事件时间线回放。
 - closeout 闭盘防护：对已过 `end_ts_ms` 的 active market，主链路 MUST 在 normalizer 前丢弃 raw 消息，并 SHOULD 在 Polymarket 模式收缩 WS 订阅移除闭盘 token；执行前风控仍以 `RISK_MARKET_CLOSED` 作为最终买单兜底。
 
 ## 6. Failure Flow (MVP)

@@ -18,6 +18,7 @@
 - 当前已落地机会检测框架基线（`AB-003`）：`StrategyEngine` 支持按策略 ID 插拔并聚合输出 `OpportunityEvent`，内置 `placeholder_v1`。
 - 当前已落地策略 v1（`AB-015`）：`book_edge_v1` 基于盘口 bid/ask/size 生成可执行机会字段（entry/target/edge_after_fee/suggested_size/ttl），并兼容 `placeholder_v1` 别名。
 - 当前已落地套利策略基线（`AB-020`）：`complement_arb_v1` 基于成对市场的 implied cost（YES ask + NO ask + fee）识别互补套利机会并输出可回放机会字段。
+- 当前已补充互补套利分档策略：`complement_arb_mid_v1`（`15m|hourly`）与 `complement_arb_5m_v1`（`5m`）在 auto 模式下按未来 1 小时窗口分开选盘，避免把超短与中短周期同档处理。
 - 当前已落地尾盘高胜率策略基线（`AB-025`）：`closeout_prob_v1` 在 `time_to_end<=2h`、`0.8 < dominant leg implied probability < 0.98`、且 `p_est=1` 扣费后正边际时发出单腿机会信号，并在概率 `>=0.99` 时发出提前止盈卖出信号。
 - 当前已落地 closeout 自动选盘集成（`AB-026`）：`--market-select-mode auto` 在 `closeout_prob_v1` 下可按 2h closeout 窗口与 dominant 概率筛选候选并自动切换 active pair；扫描通道支持分页覆盖 2h 窗口并对 `/book` 请求执行重试退避。
 - 当前已补充 closeout 闭盘防护：active market 运行时上下文新增 `active_market_end_ts_ms`；raw 链路会在 normalizer 前丢弃闭盘 market 消息（低噪 `closed_market_raw_dropped`），并在 polymarket 模式尝试热切换 WS 订阅移除闭盘 token（`closed_market_unsubscribe_applied`）；风控新增 `RISK_MARKET_CLOSED` 拒绝闭盘买单，避免“发现机会但已不可交易”。
