@@ -91,7 +91,8 @@ MVP 的重点是可追踪、可测试、可扩展，不是策略收益最大化�
   - `debug-replay`：保留 market/opportunity/execution 全链路事件，支持完整回放与定位。
 - 市场选择分层：
   - `manual`（默认）：使用 `--market-ids` 或 `--market-slug` 固定订阅。
-- `auto`：在 app 内启用候选池扫描循环（bounded workers）；`complement_arb_v1` 走 implied-cost pair 扫描，`closeout_prob_v1` 走 2h closeout + dominant probability（`0.8 <= p < 0.98`）扫描（分页拉取并覆盖 2h 窗口全量候选，`/book` 请求带重试退避），并根据 edge improvement 动态切换 active pair。
+- `auto`：在 app 内启用候选池扫描循环（bounded workers）；`complement_arb_v1` 走 implied-cost pair 扫描，`closeout_prob_v1` 走 2h closeout + dominant probability（`0.8 <= p < 0.98`）扫描（分页拉取并覆盖 2h 窗口全量候选，`/book` 请求带重试退避），并默认排除 Crypto/股票相关竞猜市场，再根据 edge improvement 动态切换 active pair。
+- `closeout_prob_v1` 市场边界：无论 manual 还是 auto，策略初始化阶段 MUST 排除 Crypto/股票相关竞猜市场，不得进入尾盘机会检测链路。
 - 当前套利策略基线：`complement_arb_v1` 可在成对市场上识别 implied cost 互补机会；`closeout_prob_v1` 可在 `time_to_end<=2h` 且 dominant leg implied probability 位于 `(0.8, 0.98)` 时生成单腿高胜率机会（按 `p_est=1` 扣费后正边际约束）；closeout 提前止盈卖出由 app 内独立 `Closeout Position Monitor` 基于“真实成交仓位”触发（`p>=0.99` 或到期强平），避免因 active pair 切换丢失止盈观察；执行层已支持单腿与多腿 paper 事件时间线回放。
 - closeout 闭盘防护：对已过 `end_ts_ms` 的 active market，主链路 MUST 在 normalizer 前丢弃 raw 消息，并 SHOULD 在 Polymarket 模式收缩 WS 订阅移除闭盘 token；执行前风控仍以 `RISK_MARKET_CLOSED` 作为最终买单兜底。
 

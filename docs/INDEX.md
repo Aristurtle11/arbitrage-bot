@@ -21,6 +21,7 @@
 - 当前已落地尾盘高胜率策略基线（`AB-025`）：`closeout_prob_v1` 在 `time_to_end<=2h`、`0.8 < dominant leg implied probability < 0.98`、且 `p_est=1` 扣费后正边际时发出单腿机会信号，并在概率 `>=0.99` 时发出提前止盈卖出信号。
 - 当前已落地 closeout 自动选盘集成（`AB-026`）：`--market-select-mode auto` 在 `closeout_prob_v1` 下可按 2h closeout 窗口与 dominant 概率筛选候选并自动切换 active pair；扫描通道支持分页覆盖 2h 窗口并对 `/book` 请求执行重试退避。
 - 当前已补充 closeout 闭盘防护：active market 运行时上下文新增 `active_market_end_ts_ms`；raw 链路会在 normalizer 前丢弃闭盘 market 消息（低噪 `closed_market_raw_dropped`），并在 polymarket 模式尝试热切换 WS 订阅移除闭盘 token（`closed_market_unsubscribe_applied`）；风控新增 `RISK_MARKET_CLOSED` 拒绝闭盘买单，避免“发现机会但已不可交易”。
+- 当前已收紧 closeout 选盘范围：`closeout_prob_v1` 在手动/自动两种选盘路径下均会排除 Crypto 与股票相关竞猜市场，避免策略参与不在目标范围的赛道。
 - 当前已补齐 closeout 持仓止盈闭环：app 内新增独立持仓监控协程，仅在 buy fill 后登记仓位并独立轮询持仓腿概率，在 `p>=0.99` 或到期时发出 sell 机会；卖单终态会回写仓位，避免 auto 切盘导致止盈漏触发。
 - 当前已落地外置结算对账基线（`AB-027`）：`reconcile-settlement.sh` 可基于机会/执行事件回放持仓、拉取赢家 token 并核算 settled PnL（含 pending/lookup_error 分类）。
 - 当前已落地多腿执行基线（`AB-021`）：paper execution 支持解析 `signal.bundle_legs` 并输出 leg + bundle 确定性执行时间线，风控同步支持 leg/bundle 双层校验。

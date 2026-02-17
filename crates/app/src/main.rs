@@ -222,9 +222,13 @@ struct GammaMarketRecord {
     #[serde(default)]
     question: Option<Value>,
     #[serde(default)]
+    description: Option<Value>,
+    #[serde(default)]
     outcomes: Option<Value>,
     #[serde(rename = "clobTokenIds", default)]
     clob_token_ids: Option<Value>,
+    #[serde(default)]
+    events: Option<Value>,
     #[serde(rename = "endDate", default)]
     end_date: Option<Value>,
     #[serde(rename = "acceptingOrders", default)]
@@ -2265,6 +2269,15 @@ async fn resolve_closeout_end_ts_ms(market_ids: &[String]) -> Result<HashMap<Str
             .ok_or_else(|| {
                 anyhow!("no gamma market record matched clob_token_ids for token_id={market_id}")
             })?;
+        let selected_slug = parse_optional_string_field(selected.slug.as_ref())
+            .unwrap_or_else(|| "unknown".to_string());
+        let selected_question = parse_optional_string_field(selected.question.as_ref())
+            .unwrap_or_else(|| selected_slug.clone());
+        if should_exclude_closeout_seed(selected, &selected_slug, &selected_question) {
+            return Err(anyhow!(
+                "closeout_prob_v1 excludes crypto/stock markets: token_id={market_id}, slug={selected_slug}, question={selected_question}"
+            ));
+        }
 
         let end_date = parse_optional_string_field(selected.end_date.as_ref())
             .ok_or_else(|| anyhow!("missing endDate for token_id={market_id}"))?;
@@ -2386,7 +2399,108 @@ fn build_market_scan_query(
     }
 }
 
-fn parse_scan_seed(record: &GammaMarketRecord) -> Option<ScanSeed> {
+fn append_event_texts(value: Option<&Value>, out: &mut Vec<String>) {
+    let Some(events) = value.and_then(Value::as_array) else {
+        return;
+    };
+    for event in events {
+        for key in ["slug", "title", "ticker", "description", "seriesSlug"] {
+            if let Some(raw) = parse_optional_string_field(event.get(key)) {
+                out.push(raw);
+            }
+        }
+        let Some(series) = event.get("series").and_then(Value::as_array) else {
+            continue;
+        };
+        for item in series {
+            for key in ["slug", "title", "ticker"] {
+                if let Some(raw) = parse_optional_string_field(item.get(key)) {
+                    out.push(raw);
+                }
+            }
+        }
+    }
+}
+
+fn scan_text_tokens(text: &str) -> HashSet<String> {
+    let normalized: String = text
+        .chars()
+        .map(|ch| {
+            if ch.is_ascii_alphanumeric() {
+                ch.to_ascii_lowercase()
+            } else {
+                ' '
+            }
+        })
+        .collect();
+    normalized
+        .split_whitespace()
+        .filter(|token| !token.is_empty())
+        .map(ToString::to_string)
+        .collect()
+}
+
+fn should_exclude_closeout_seed(record: &GammaMarketRecord, slug: &str, question: &str) -> bool {
+    let mut parts = vec![slug.to_string(), question.to_string()];
+    if let Some(description) = parse_optional_string_field(record.description.as_ref()) {
+        parts.push(description);
+    }
+    append_event_texts(record.events.as_ref(), &mut parts);
+
+    let full_text = parts
+        .iter()
+        .map(|part| part.to_ascii_lowercase())
+        .collect::<Vec<String>>()
+        .join(" ");
+    let tokens = scan_text_tokens(&full_text);
+
+    let crypto_token_match = [
+        "crypto",
+        "cryptocurrency",
+        "bitcoin",
+        "btc",
+        "ethereum",
+        "eth",
+        "solana",
+        "sol",
+        "dogecoin",
+        "doge",
+        "xrp",
+        "litecoin",
+        "ltc",
+        "cardano",
+        "ada",
+        "binance",
+        "bnb",
+        "airdrop",
+        "altcoin",
+        "memecoin",
+        "defi",
+    ]
+    .iter()
+    .any(|keyword| tokens.contains(*keyword));
+    if crypto_token_match || full_text.contains("btcusdt") || full_text.contains("ethusdt") {
+        return true;
+    }
+
+    let stock_token_match = [
+        "stock", "stocks", "equity", "equities", "nasdaq", "nyse", "sp500", "dow", "nikkei",
+        "ftse", "russell", "aapl", "tsla", "nvda", "msft", "amzn", "meta", "goog", "spy", "qqq",
+    ]
+    .iter()
+    .any(|keyword| tokens.contains(*keyword));
+    if stock_token_match
+        || full_text.contains("s&p")
+        || full_text.contains("dow jones")
+        || full_text.contains("share price")
+    {
+        return true;
+    }
+
+    false
+}
+
+fn parse_scan_seed(record: &GammaMarketRecord, mode: AutoScanMode) -> Option<ScanSeed> {
     let accepting_orders =
         parse_optional_bool_field(record.accepting_orders.as_ref()).unwrap_or(true);
     if !accepting_orders {
@@ -2400,6 +2514,13 @@ fn parse_scan_seed(record: &GammaMarketRecord) -> Option<ScanSeed> {
     let slug = parse_optional_string_field(record.slug.as_ref())?;
     let slug = slug.trim();
     if slug.is_empty() {
+        return None;
+    }
+    let question =
+        parse_optional_string_field(record.question.as_ref()).unwrap_or_else(|| slug.to_string());
+    if matches!(mode, AutoScanMode::CloseoutProb)
+        && should_exclude_closeout_seed(record, slug, &question)
+    {
         return None;
     }
 
@@ -2436,8 +2557,7 @@ fn parse_scan_seed(record: &GammaMarketRecord) -> Option<ScanSeed> {
 
     Some(ScanSeed {
         slug: slug.to_string(),
-        question: parse_optional_string_field(record.question.as_ref())
-            .unwrap_or_else(|| slug.to_string()),
+        question,
         volume_24h,
         token_leg_a: unique_tokens[0].clone(),
         token_leg_b: unique_tokens[1].clone(),
@@ -2714,7 +2834,10 @@ async fn scan_candidates(cfg: &AppConfig, mode: AutoScanMode) -> Result<Compleme
         fetch_gamma_market_records(&client, &query, gamma_timeout_ms, &query_context).await?
     };
 
-    let mut seeds: Vec<ScanSeed> = records.iter().filter_map(parse_scan_seed).collect();
+    let mut seeds: Vec<ScanSeed> = records
+        .iter()
+        .filter_map(|record| parse_scan_seed(record, mode))
+        .collect();
     if matches!(mode, AutoScanMode::CloseoutProb) {
         seeds.retain(|seed| {
             let Some(end_ts_ms) = seed.end_ts_ms else {
@@ -4351,8 +4474,10 @@ mod tests {
             id: None,
             slug: Some(serde_json::json!("my-market")),
             question: Some(serde_json::json!("Q")),
+            description: None,
             outcomes: Some(serde_json::json!("[\"Yes\",\"No\"]")),
             clob_token_ids: Some(serde_json::json!("[\"id-yes\",\"id-no\"]")),
+            events: None,
             end_date: None,
             accepting_orders: None,
             closed: None,
@@ -4373,8 +4498,10 @@ mod tests {
             id: None,
             slug: Some(serde_json::json!("other-market")),
             question: None,
+            description: None,
             outcomes: Some(serde_json::json!("[\"Yes\",\"No\"]")),
             clob_token_ids: Some(serde_json::json!("[\"id-yes\",\"id-no\"]")),
+            events: None,
             end_date: None,
             accepting_orders: None,
             closed: None,
@@ -4392,20 +4519,81 @@ mod tests {
             id: None,
             slug: Some(serde_json::json!("scan-market")),
             question: Some(serde_json::json!("Scan Question")),
+            description: None,
             outcomes: Some(serde_json::json!("[\"Yes\",\"No\"]")),
             clob_token_ids: Some(serde_json::json!("[\"id-a\",\"id-a\",\"id-b\"]")),
+            events: None,
             end_date: None,
             accepting_orders: None,
             closed: None,
             volume_24h: Some(serde_json::json!("77.0")),
         };
 
-        let seed = parse_scan_seed(&record).expect("seed should parse");
+        let seed = parse_scan_seed(&record, AutoScanMode::CloseoutProb).expect("seed should parse");
         assert_eq!(seed.token_leg_a, "id-a");
         assert_eq!(seed.token_leg_b, "id-b");
         assert_eq!(seed.outcome_leg_a.as_deref(), Some("Yes"));
         assert_eq!(seed.outcome_leg_b.as_deref(), Some("No"));
         assert_eq!(seed.volume_24h, 77.0);
+    }
+
+    #[test]
+    fn parse_scan_seed_closeout_rejects_crypto_market() {
+        let record = GammaMarketRecord {
+            id: None,
+            slug: Some(serde_json::json!("will-bitcoin-hit-200k")),
+            question: Some(serde_json::json!("Will Bitcoin hit $200k in 2026?")),
+            description: None,
+            outcomes: Some(serde_json::json!("[\"Yes\",\"No\"]")),
+            clob_token_ids: Some(serde_json::json!("[\"id-a\",\"id-b\"]")),
+            events: None,
+            end_date: None,
+            accepting_orders: Some(serde_json::json!(true)),
+            closed: Some(serde_json::json!(false)),
+            volume_24h: Some(serde_json::json!("77.0")),
+        };
+
+        assert!(parse_scan_seed(&record, AutoScanMode::CloseoutProb).is_none());
+    }
+
+    #[test]
+    fn parse_scan_seed_closeout_rejects_stock_market() {
+        let record = GammaMarketRecord {
+            id: None,
+            slug: Some(serde_json::json!("will-tsla-stock-close-above-600")),
+            question: Some(serde_json::json!(
+                "Will TSLA stock close above $600 this week?"
+            )),
+            description: None,
+            outcomes: Some(serde_json::json!("[\"Yes\",\"No\"]")),
+            clob_token_ids: Some(serde_json::json!("[\"id-a\",\"id-b\"]")),
+            events: None,
+            end_date: None,
+            accepting_orders: Some(serde_json::json!(true)),
+            closed: Some(serde_json::json!(false)),
+            volume_24h: Some(serde_json::json!("77.0")),
+        };
+
+        assert!(parse_scan_seed(&record, AutoScanMode::CloseoutProb).is_none());
+    }
+
+    #[test]
+    fn parse_scan_seed_complement_keeps_crypto_market() {
+        let record = GammaMarketRecord {
+            id: None,
+            slug: Some(serde_json::json!("will-bitcoin-hit-200k")),
+            question: Some(serde_json::json!("Will Bitcoin hit $200k in 2026?")),
+            description: None,
+            outcomes: Some(serde_json::json!("[\"Yes\",\"No\"]")),
+            clob_token_ids: Some(serde_json::json!("[\"id-a\",\"id-b\"]")),
+            events: None,
+            end_date: None,
+            accepting_orders: Some(serde_json::json!(true)),
+            closed: Some(serde_json::json!(false)),
+            volume_24h: Some(serde_json::json!("77.0")),
+        };
+
+        assert!(parse_scan_seed(&record, AutoScanMode::ComplementArb).is_some());
     }
 
     #[test]
