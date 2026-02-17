@@ -93,6 +93,10 @@
 | Field | Type | Description |
 | --- | --- | --- |
 | `execution_event_id` | string | 执行事件 ID |
+| `opportunity_id` | string | 来源机会 ID（用于直接关联策略信号） |
+| `strategy_id` | string | 来源策略 ID |
+| `market_id` | `MarketId` | 执行对应市场标识 |
+| `market_slug` | string? | 市场 slug（若运行时可解析则填充） |
 | `order_id` | string | 关联订单 |
 | `order_size` | `Size` | 订单原始数量快照（来自 `SimOrderIntent.size`） |
 | `status` | enum(`accepted`,`partial_fill`,`filled`,`cancelled`,`rejected`,`expired`) | 执行状态 |

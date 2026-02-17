@@ -6,5 +6,4 @@
 
 | 成员 | 地位 | 功能 |
 | --- | --- | --- |
-| [events_market_state_smoke.jsonl](events_market_state_smoke.jsonl) | 调试样例输出 | 市场状态聚合链路的本地 smoke run 事件记录 |
-| [events_slug_smoke.jsonl](events_slug_smoke.jsonl) | 调试样例输出 | `--market-slug` 自动解析后的真实行情 smoke run 事件记录 |
+| （当前为空） | 占位说明 | 运行产物文件会按执行命令动态生成，不在仓库中长期保留 |

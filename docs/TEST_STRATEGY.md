@@ -33,12 +33,15 @@ MVP 关注稳定性和可回归，不以性能压测为主。
 - `OpportunityEvent -> ExecutionEvent -> EventStore` 协作路径。
 - book-driven execution 回放确定性：同输入两次运行输出一致的执行状态序列与执行事件 ID。
 - 外置交易行为观测 smoke：`report-trade-activity.sh` 基于样例输入校验文本/JSON 报告关键字段。
+- 外置结算对账 smoke：`reconcile-settlement.sh` 基于机会/执行样例与公开市场结算结果，校验 resolved/pending 分类与 settled PnL 统计。
 - 运行模式行为校验：`low-latency` 仅持久化终态执行事件，`debug-replay` 持久化全链路事件。
 - 候选池自动模式校验：`market-select-mode=auto` 在无手工 market id 输入时可完成 bootstrap，并在阈值满足时执行 market pair 切换。
+- 自动选盘策略模式校验：`market-select-mode=auto` 下 `complement_arb_v1` 与 `closeout_prob_v1` 的模式识别、冲突拒绝（两者同时启用）与缺失策略拒绝路径需覆盖。
 - 数据完整性门禁：消息形态必填字段缺失应被拒绝（`missing_*`），未知形态应拒绝（`unknown_message_shape`）。
 - 数据完整性阈值：连续错误阈值与错误率阈值触发逻辑需要单元测试覆盖。
 - 套利策略校验：`complement_arb_v1` 需覆盖“成对 legs 就绪才发机会”“阈值抑制 no-op”“双腿配置缺失报错”。
-- 多腿执行校验：`engine-execution` 需覆盖“bundle 双腿成交时间线”与“任一 leg 拒绝导致 bundle 拒绝”路径；`RiskGuard` 需覆盖 bundle leg/bundle total 双层风控。
+- 尾盘高胜率策略校验：`closeout_prob_v1` 需覆盖“2h 时间窗 gating”“dominant leg 概率阈值（`0.8 < p < 0.98`）”“扣费后正边际 gating”“`p>=0.99` 提前止盈卖出信号”。
+- 多腿执行校验：`engine-execution` 需覆盖“bundle 双腿成交时间线”与“任一 leg 拒绝导致 bundle 拒绝”路径；`RiskGuard` 需覆盖 bundle leg/bundle total 双层风控、余额不足拒单、市场重入锁、卖出回款释放资金路径。
 - 幂等写入与重复消息处理路径。
 - 优雅停机路径：`shutdown -> drain -> flush` 不丢关键事件。
 - MVP 运行 smoke：`scripts/verify-mvp-smoke.sh` 验证 lifecycle/heartbeat/执行事件存在性。

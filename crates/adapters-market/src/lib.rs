@@ -747,9 +747,22 @@ where
                 Ok(None) => return Ok(None),
                 Err(err) => {
                     warn!(error = %err, "market stream error; reconnecting with fallback");
-                    sleep(Duration::from_millis(self.reconnect_backoff_ms)).await;
-                    self.stream.connect().await?;
-                    self.enqueue_snapshots("rest-recovery", true).await;
+                    loop {
+                        sleep(Duration::from_millis(self.reconnect_backoff_ms)).await;
+                        match self.stream.connect().await {
+                            Ok(()) => {
+                                self.enqueue_snapshots("rest-recovery", true).await;
+                                break;
+                            }
+                            Err(connect_err) => {
+                                warn!(
+                                    error = %connect_err,
+                                    reconnect_backoff_ms = self.reconnect_backoff_ms,
+                                    "market stream reconnect failed; retrying"
+                                );
+                            }
+                        }
+                    }
 
                     if let Some(recovery) = self.pending_recovery.pop_front() {
                         return Ok(Some(recovery));

@@ -56,13 +56,15 @@ process_stages:
     name: Arbitrage Implementation
     status: in_progress
     objective: 在真实公开行情上落地可执行套利机会检测并进入 paper 盈亏验证。
-    items: [AB-020, AB-021, AB-022, AB-023]
+    items: [AB-020, AB-021, AB-022, AB-023, AB-025, AB-026, AB-027]
     stage_exit_criteria:
       - Complement arbitrage strategy emits stable opportunities on paired markets
       - Paper execution replay includes opportunity-to-execution trace for arbitrage strategy
       - Sampled paper runs produce non-negative pnl_estimate under controlled thresholds
       - Candidate-market scan is available to avoid manual blind market selection
       - App auto mode can bootstrap/switch candidate pairs with bounded concurrent scan workers
+      - Auto mode supports both complement arbitrage and closeout probability strategy paths
+      - External settlement reconciliation can verify winner/loser outcomes and settled PnL from paper events
 
   - id: PS-5A
     name: Post-Paper Strategy Hardening
@@ -289,11 +291,13 @@ items:
     type: reliability
     dependencies: [AB-015]
     scope:
-      - Add pre-execution risk checks (max single order size, total exposure cap, cooldown, circuit breaker)
+      - Add pre-execution risk checks (max single order size, total exposure cap, cooldown, market reentry lock, circuit breaker)
+      - Add paper capital guard (initial capital pool, buy-side capital deduction, sell-side capital release)
       - Emit explicit reject reason code for blocked opportunities/orders
       - Keep risk rules configurable without expanding app runtime boundary
     acceptance_criteria:
-      - Risk violations block execution with machine-readable reason codes
+      - Risk violations block execution with machine-readable reason codes (including insufficient capital and market reentry lock)
+      - Capital exhaustion blocks new buy orders; sell fills release capital and allow subsequent orders
       - Normal opportunities pass without behavior regression
       - Risk decisions are replayable from persisted event stream
     dod:
@@ -451,6 +455,62 @@ items:
       - Deterministic replay tests for pair validation and timing gates
       - Strategy/paper calibration report captured under docs runbook or artifacts
       - cargo test --all
+
+  - id: AB-025
+    title: Implement closeout high-win-rate strategy baseline (2h + 0.8<p<0.98 + early-exit)
+    priority: P0
+    status: done
+    type: feature
+    dependencies: [AB-015, AB-013]
+    scope:
+      - Add built-in strategy `closeout_prob_v1` for paired YES/NO token markets
+      - Gate buy opportunity by closeout window (`time_to_end <= 2h`) and dominant-leg implied probability (`0.8 < p < 0.98`)
+      - Use fixed `p_est=1` assumption and emit buy signal only when `1 - ask - fee` is positive
+      - Emit early take-profit sell signal when held dominant-leg implied probability reaches `>=0.99`
+    acceptance_criteria:
+      - Strategy emits no buy opportunity when outside 2h closeout window, dominant implied probability `<=0.8`, or `>=0.98`
+      - Strategy emits single-leg buy opportunity only when post-fee edge is positive
+      - Strategy emits early sell signal when dominant implied probability reaches `>=0.99`
+      - Opportunity payload includes pair snapshots, implied probability, closeout timing fields, and fee-adjusted edge
+    dod:
+      - Unit tests cover emit/no-op/time-window/probability-threshold paths
+      - cargo test -p engine-strategy
+
+  - id: AB-026
+    title: Integrate closeout strategy into auto market-select mode
+    priority: P0
+    status: done
+    type: feature
+    dependencies: [AB-023, AB-025]
+    scope:
+      - Extend app auto scanner to support `closeout_prob_v1` candidate selection semantics
+      - Enforce auto mode strategy selection contract (`complement_arb_v1` xor `closeout_prob_v1`)
+      - Keep candidate bootstrap/switch runtime path shared across complement/closeout modes
+    acceptance_criteria:
+      - `--market-select-mode auto --strategies closeout_prob_v1` can bootstrap active pair without manual ids
+      - Auto mode rejects ambiguous strategy mix (`complement_arb_v1` + `closeout_prob_v1`) and missing auto strategy
+      - Candidate pool logs include closeout-specific diagnostic fields when closeout mode is active
+    dod:
+      - cargo test -p app
+      - docs/CONFIG_SPEC.md and docs/INDEX.md updated
+
+  - id: AB-027
+    title: Add external settlement reconciliation for paper trading
+    priority: P0
+    status: done
+    type: reliability
+    dependencies: [AB-025]
+    scope:
+      - Add external script to join opportunity/execution events and reconstruct filled paper positions
+      - Query public market metadata to determine settled winner token and settlement price
+      - Compute settled gross/fee/net PnL and classify records into resolved/pending/lookup_error
+    acceptance_criteria:
+      - Script can filter by run_id/strategy_id and print per-order reconciliation rows
+      - Script reports summary counts and settled PnL aggregates independent of runtime logs
+      - Script outputs pending records separately when market not resolved yet
+    dod:
+      - Script `--help` works and validates arguments
+      - `scripts/INDEX.md` and `docs/INDEX.md` are updated
 
   - id: AB-014
     title: Add cloud observability baseline (near-live stage)

@@ -95,6 +95,7 @@ fn build_execution_event_id(order_id: &str, status: &ExecutionStatus) -> String 
 }
 
 struct ExecutionEventArgs<'a> {
+    trace: &'a ExecutionTraceContext,
     order_id: &'a str,
     status: ExecutionStatus,
     order_size: Decimal,
@@ -104,6 +105,31 @@ struct ExecutionEventArgs<'a> {
     pnl_estimate: Decimal,
     error_code: Option<&'a str>,
     ts_execution_ms: i64,
+}
+
+#[derive(Debug, Clone)]
+struct ExecutionTraceContext {
+    opportunity_id: String,
+    strategy_id: String,
+    market_id: String,
+    market_slug: Option<String>,
+}
+
+impl ExecutionTraceContext {
+    fn from_opportunity(opp: &OpportunityEvent) -> Self {
+        Self {
+            opportunity_id: opp.opportunity_id.clone(),
+            strategy_id: opp.strategy_id.clone(),
+            market_id: opp.market_id.clone(),
+            market_slug: extract_market_slug(opp),
+        }
+    }
+
+    fn with_market_id(&self, market_id: impl Into<String>) -> Self {
+        let mut next = self.clone();
+        next.market_id = market_id.into();
+        next
+    }
 }
 
 fn json_path<'a>(value: &'a Value, path: &[&str]) -> Option<&'a Value> {
@@ -157,6 +183,22 @@ fn read_decimal(value: &Value, path: &[&str], default: Decimal) -> Decimal {
     json_path(value, path)
         .and_then(parse_decimal)
         .unwrap_or(default)
+}
+
+fn extract_market_slug(opp: &OpportunityEvent) -> Option<String> {
+    [
+        ["runtime", "market_slug"].as_slice(),
+        ["pair", "slug"].as_slice(),
+        ["market", "slug"].as_slice(),
+    ]
+    .into_iter()
+    .find_map(|path| {
+        json_path(&opp.inputs, path)
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|value| !value.is_empty())
+            .map(ToString::to_string)
+    })
 }
 
 fn parse_book_execution_input(
@@ -449,6 +491,10 @@ fn decide_fill_plan(input: &BookExecutionInput) -> FillPlan {
 fn build_execution_event(args: ExecutionEventArgs<'_>) -> ExecutionEvent {
     ExecutionEvent {
         execution_event_id: build_execution_event_id(args.order_id, &args.status),
+        opportunity_id: args.trace.opportunity_id.clone(),
+        strategy_id: args.trace.strategy_id.clone(),
+        market_id: args.trace.market_id.clone(),
+        market_slug: args.trace.market_slug.clone(),
         order_id: args.order_id.to_string(),
         order_size: args.order_size,
         status: args.status,
@@ -489,6 +535,7 @@ struct LegExecutionResult {
 fn execute_single_leg(
     order_id: &str,
     input: &BookExecutionInput,
+    trace: &ExecutionTraceContext,
     ts_base: i64,
     fee_rate: Decimal,
 ) -> LegExecutionResult {
@@ -496,6 +543,7 @@ fn execute_single_leg(
 
     if matches!(fill_plan.decision, FillDecision::Rejected) {
         let rejected = build_execution_event(ExecutionEventArgs {
+            trace,
             order_id,
             status: ExecutionStatus::Rejected,
             order_size: input.order_size,
@@ -519,6 +567,7 @@ fn execute_single_leg(
 
     let mut events = Vec::new();
     events.push(build_execution_event(ExecutionEventArgs {
+        trace,
         order_id,
         status: ExecutionStatus::Accepted,
         order_size: input.order_size,
@@ -535,6 +584,7 @@ fn execute_single_leg(
             let (fee, pnl) =
                 compute_fee_and_pnl(fee_rate, input.gross_edge_bps, fill_plan.filled_size);
             events.push(build_execution_event(ExecutionEventArgs {
+                trace,
                 order_id,
                 status: ExecutionStatus::Filled,
                 order_size: input.order_size,
@@ -559,6 +609,7 @@ fn execute_single_leg(
             let (fee, pnl) =
                 compute_fee_and_pnl(fee_rate, input.gross_edge_bps, fill_plan.filled_size);
             events.push(build_execution_event(ExecutionEventArgs {
+                trace,
                 order_id,
                 status: ExecutionStatus::PartialFill,
                 order_size: input.order_size,
@@ -577,6 +628,7 @@ fn execute_single_leg(
                 ExecutionStatus::Cancelled
             };
             events.push(build_execution_event(ExecutionEventArgs {
+                trace,
                 order_id,
                 status: terminal_status.clone(),
                 order_size: input.order_size,
@@ -604,6 +656,7 @@ fn execute_single_leg(
                 ExecutionStatus::Cancelled
             };
             events.push(build_execution_event(ExecutionEventArgs {
+                trace,
                 order_id,
                 status: terminal_status.clone(),
                 order_size: input.order_size,
@@ -636,6 +689,7 @@ fn execute_bundle(
 ) -> Vec<ExecutionEvent> {
     let mut events = Vec::new();
     let mut leg_results = Vec::with_capacity(input.legs.len());
+    let trace = ExecutionTraceContext::from_opportunity(opp);
 
     for (idx, leg) in input.legs.iter().enumerate() {
         let order_id = format!(
@@ -644,7 +698,14 @@ fn execute_bundle(
             idx + 1,
             leg.market_id
         );
-        let leg_result = execute_single_leg(&order_id, leg, ts_base + (idx as i64 * 10), fee_rate);
+        let leg_trace = trace.with_market_id(leg.market_id.clone());
+        let leg_result = execute_single_leg(
+            &order_id,
+            leg,
+            &leg_trace,
+            ts_base + (idx as i64 * 10),
+            fee_rate,
+        );
         events.extend(leg_result.events.clone());
         leg_results.push(leg_result);
     }
@@ -669,6 +730,7 @@ fn execute_bundle(
     let bundle_ts_base = ts_base + (input.legs.len() as i64 * 10) + 1;
 
     events.push(build_execution_event(ExecutionEventArgs {
+        trace: &trace,
         order_id: &bundle_order_id,
         status: ExecutionStatus::Accepted,
         order_size: bundle_order_size,
@@ -682,6 +744,7 @@ fn execute_bundle(
 
     if any_rejected {
         events.push(build_execution_event(ExecutionEventArgs {
+            trace: &trace,
             order_id: &bundle_order_id,
             status: ExecutionStatus::Rejected,
             order_size: bundle_order_size,
@@ -697,6 +760,7 @@ fn execute_bundle(
 
     if all_filled {
         events.push(build_execution_event(ExecutionEventArgs {
+            trace: &trace,
             order_id: &bundle_order_id,
             status: ExecutionStatus::Filled,
             order_size: bundle_order_size,
@@ -712,6 +776,7 @@ fn execute_bundle(
 
     if bundle_filled_size > Decimal::ZERO {
         events.push(build_execution_event(ExecutionEventArgs {
+            trace: &trace,
             order_id: &bundle_order_id,
             status: ExecutionStatus::PartialFill,
             order_size: bundle_order_size,
@@ -741,6 +806,7 @@ fn execute_bundle(
     };
 
     events.push(build_execution_event(ExecutionEventArgs {
+        trace: &trace,
         order_id: &bundle_order_id,
         status: terminal_status,
         order_size: bundle_order_size,
@@ -792,7 +858,9 @@ impl ExecutionEngine for PaperExecutionEngine {
 
         let input = parse_book_execution_input(opp, self.order_size, self.fee_bps)?;
         let order_id = format!("order-{}", opp.opportunity_id);
-        let result = execute_single_leg(&order_id, &input, ts, fee_rate);
+        let trace =
+            ExecutionTraceContext::from_opportunity(opp).with_market_id(input.market_id.clone());
+        let result = execute_single_leg(&order_id, &input, &trace, ts, fee_rate);
         let fill_plan = decide_fill_plan(&input);
         if matches!(result.terminal_status, ExecutionStatus::Rejected) {
             info!(
@@ -941,6 +1009,33 @@ mod tests {
         assert_eq!(out[0].status, ExecutionStatus::Accepted);
         assert_eq!(out[1].status, ExecutionStatus::Filled);
         assert_eq!(out[1].filled_size, Decimal::new(10, 0));
+    }
+
+    #[tokio::test]
+    async fn execution_event_carries_market_trace_fields() {
+        let mut engine = PaperExecutionEngine::new(0, Decimal::new(10, 0));
+        let mut opp = sample_opp(100, "buy", Decimal::new(1, 0), Decimal::new(100, 0), 3_000);
+        opp.inputs["runtime"] = serde_json::json!({
+            "market_slug": "btc-updown-5m-1771305600"
+        });
+        let out = engine
+            .on_opportunity(
+                &opp,
+                &ExecutionContext {
+                    run_id: "run-1".to_string(),
+                },
+            )
+            .await
+            .expect("execution should pass");
+        let terminal = out.last().expect("must emit terminal event");
+
+        assert_eq!(terminal.opportunity_id, opp.opportunity_id);
+        assert_eq!(terminal.strategy_id, opp.strategy_id);
+        assert_eq!(terminal.market_id, opp.market_id);
+        assert_eq!(
+            terminal.market_slug.as_deref(),
+            Some("btc-updown-5m-1771305600")
+        );
     }
 
     #[tokio::test]

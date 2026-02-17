@@ -1,13 +1,13 @@
 // @Input 依赖: [domain 事件模型与 Strategy trait]
-// @Output 提供: [MarketStateStore 状态聚合器与可插拔机会检测策略实现]
+// @Output 提供: [MarketStateStore 状态聚合器、策略构建期元数据选项、可插拔机会检测策略实现]
 // @Pos 【身份】 策略引擎层实现。
 //      【权力】 聚合快照+增量行情状态，并从状态化事件生成机会事件。
-//      【约束】 当前执行引擎仍为单腿 paper 语义，多腿套利执行在后续阶段扩展。
+//      【约束】 输出机会事件必须保持可回放与可执行字段契约，兼容单腿与多腿 paper 执行路径。
 
 use domain::{now_ms, MarketEvent, OpportunityEvent, Strategy, StrategyContext, StrategyError};
 use num_traits::ToPrimitive;
 use rust_decimal::Decimal;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use tracing::debug;
 
 #[derive(Debug, Clone)]
@@ -129,6 +129,11 @@ impl MarketStateStore {
 
 pub type BoxedStrategy = Box<dyn Strategy + Send>;
 
+#[derive(Debug, Clone, Default)]
+pub struct StrategyBuildOptions {
+    pub closeout_end_ts_ms: HashMap<String, i64>,
+}
+
 pub struct RegisteredStrategy {
     strategy_id: String,
     inner: BoxedStrategy,
@@ -169,6 +174,7 @@ impl StrategyEngine {
         min_edge_bps: i64,
         fee_bps: i64,
         market_ids: &[String],
+        build_options: &StrategyBuildOptions,
     ) -> Result<Self, StrategyError> {
         if ids.is_empty() {
             return Err(StrategyError::InvalidInput(
@@ -185,7 +191,13 @@ impl StrategyEngine {
                 ));
             }
 
-            let plugin = build_builtin_strategy(strategy_id, min_edge_bps, fee_bps, market_ids)?;
+            let plugin = build_builtin_strategy(
+                strategy_id,
+                min_edge_bps,
+                fee_bps,
+                market_ids,
+                build_options,
+            )?;
             registered.push(RegisteredStrategy::new(strategy_id.to_string(), plugin)?);
         }
 
@@ -676,11 +688,410 @@ impl Strategy for ComplementArbStrategy {
     }
 }
 
+#[derive(Debug)]
+pub struct CloseoutProbStrategy {
+    strategy_id: String,
+    fee_bps: i64,
+    default_ttl_ms: u64,
+    closeout_window_ms: i64,
+    probability_entry_min: Decimal,
+    probability_entry_max: Decimal,
+    probability_exit: Decimal,
+    assumed_probability: Decimal,
+    pair_market_ids: Vec<String>,
+    market_end_ts_ms: HashMap<String, i64>,
+    legs: HashMap<String, PairLegSnapshot>,
+    active_positions: HashMap<String, CloseoutPosition>,
+    completed_markets: HashSet<String>,
+    next_id: u64,
+}
+
+#[derive(Debug, Clone)]
+struct CloseoutPosition {
+    entry_price: Decimal,
+    suggested_size: Decimal,
+    opened_ts_ms: i64,
+    closeout_end_ts_ms: i64,
+}
+
+impl CloseoutProbStrategy {
+    pub fn new(
+        strategy_id: impl Into<String>,
+        fee_bps: i64,
+        market_ids: &[String],
+        closeout_end_ts_ms: &HashMap<String, i64>,
+    ) -> Result<Self, StrategyError> {
+        let mut pair_market_ids = Vec::new();
+        for market_id in market_ids {
+            let value = market_id.trim();
+            if value.is_empty() {
+                continue;
+            }
+            if pair_market_ids.iter().any(|item| item == value) {
+                continue;
+            }
+            pair_market_ids.push(value.to_string());
+            if pair_market_ids.len() == 2 {
+                break;
+            }
+        }
+
+        if pair_market_ids.len() < 2 {
+            return Err(StrategyError::InvalidInput(
+                "closeout_prob_v1 requires at least two market ids".to_string(),
+            ));
+        }
+
+        let mut market_end_ts_ms = HashMap::new();
+        for market_id in &pair_market_ids {
+            let Some(end_ts_ms) = closeout_end_ts_ms.get(market_id).copied() else {
+                return Err(StrategyError::InvalidInput(format!(
+                    "closeout_prob_v1 missing end timestamp for market id={market_id}"
+                )));
+            };
+            market_end_ts_ms.insert(market_id.clone(), end_ts_ms);
+        }
+
+        Ok(Self {
+            strategy_id: strategy_id.into(),
+            fee_bps,
+            default_ttl_ms: 2_000,
+            closeout_window_ms: 2 * 60 * 60 * 1_000,
+            probability_entry_min: Decimal::new(80, 2),
+            probability_entry_max: Decimal::new(98, 2),
+            probability_exit: Decimal::new(99, 2),
+            assumed_probability: Decimal::ONE,
+            pair_market_ids,
+            market_end_ts_ms,
+            legs: HashMap::new(),
+            active_positions: HashMap::new(),
+            completed_markets: HashSet::new(),
+            next_id: 1,
+        })
+    }
+
+    fn next_opportunity_id(&mut self) -> String {
+        let id = self.next_id;
+        self.next_id += 1;
+        format!("{}-opp-{id}", self.strategy_id)
+    }
+}
+
+impl Strategy for CloseoutProbStrategy {
+    fn on_market_event(
+        &mut self,
+        event: &MarketEvent,
+        _ctx: &StrategyContext,
+    ) -> Result<Vec<OpportunityEvent>, StrategyError> {
+        if !self.pair_market_ids.iter().any(|id| id == &event.market_id) {
+            return Ok(Vec::new());
+        }
+
+        let Some(snapshot) = PairLegSnapshot::from_event(event) else {
+            return Ok(Vec::new());
+        };
+        self.legs.insert(event.market_id.clone(), snapshot);
+
+        let leg_a_id = self.pair_market_ids[0].clone();
+        let leg_b_id = self.pair_market_ids[1].clone();
+        let (Some(leg_a), Some(leg_b)) = (self.legs.get(&leg_a_id), self.legs.get(&leg_b_id))
+        else {
+            return Ok(Vec::new());
+        };
+
+        let leg_a = leg_a.clone();
+        let leg_b = leg_b.clone();
+
+        let leg_a_end_ts_ms = self
+            .market_end_ts_ms
+            .get(&leg_a_id)
+            .copied()
+            .ok_or_else(|| {
+                StrategyError::InvalidInput(format!(
+                    "closeout_prob_v1 missing end timestamp for market id={leg_a_id}"
+                ))
+            })?;
+        let leg_b_end_ts_ms = self
+            .market_end_ts_ms
+            .get(&leg_b_id)
+            .copied()
+            .ok_or_else(|| {
+                StrategyError::InvalidInput(format!(
+                    "closeout_prob_v1 missing end timestamp for market id={leg_b_id}"
+                ))
+            })?;
+
+        let end_ts_ms = leg_a_end_ts_ms.min(leg_b_end_ts_ms);
+        let time_to_end_ms = end_ts_ms - event.ts_event_ms;
+        if time_to_end_ms <= 0 || time_to_end_ms > self.closeout_window_ms {
+            return Ok(Vec::new());
+        }
+
+        let mid_leg_a = (leg_a.best_bid + leg_a.best_ask) / Decimal::new(2, 0);
+        let mid_leg_b = (leg_b.best_bid + leg_b.best_ask) / Decimal::new(2, 0);
+        let denominator = mid_leg_a + mid_leg_b;
+        if denominator <= Decimal::ZERO {
+            return Ok(Vec::new());
+        }
+
+        let prob_leg_a = mid_leg_a / denominator;
+        let prob_leg_b = mid_leg_b / denominator;
+        let (dominant_leg, dominant_prob, hedge_leg, hedge_prob) = if prob_leg_a >= prob_leg_b {
+            (&leg_a, prob_leg_a, &leg_b, prob_leg_b)
+        } else {
+            (&leg_b, prob_leg_b, &leg_a, prob_leg_a)
+        };
+
+        let fee_rate = Decimal::from(self.fee_bps) / Decimal::new(10_000, 0);
+        let maybe_exit = self
+            .active_positions
+            .get(&leg_a.market_id)
+            .cloned()
+            .map(|position| (&leg_a, prob_leg_a, position))
+            .or_else(|| {
+                self.active_positions
+                    .get(&leg_b.market_id)
+                    .cloned()
+                    .map(|position| (&leg_b, prob_leg_b, position))
+            });
+        if let Some((exit_leg, exit_prob, position)) = maybe_exit {
+            if exit_prob >= self.probability_exit
+                || event.ts_event_ms >= position.closeout_end_ts_ms
+            {
+                self.active_positions.remove(&exit_leg.market_id);
+                self.completed_markets.insert(exit_leg.market_id.clone());
+
+                let exit_price = exit_leg.best_bid;
+                if exit_price <= Decimal::ZERO {
+                    return Ok(Vec::new());
+                }
+                let gross_edge = exit_price - position.entry_price;
+                let gross_edge_bps = if position.entry_price > Decimal::ZERO {
+                    ((gross_edge / position.entry_price) * Decimal::new(10_000, 0))
+                        .round_dp(0)
+                        .to_i64()
+                        .unwrap_or(0)
+                } else {
+                    0
+                };
+                let edge_bps = gross_edge_bps - self.fee_bps;
+                let opportunity_id = self.next_opportunity_id();
+
+                debug!(
+                    event_id = %event.event_id,
+                    strategy_id = %self.strategy_id,
+                    exit_market_id = %exit_leg.market_id,
+                    exit_prob = %exit_prob.round_dp(6),
+                    exit_best_bid = %exit_leg.best_bid,
+                    entry_price = %position.entry_price,
+                    edge_bps,
+                    "closeout probability strategy emitted early exit signal"
+                );
+
+                let opportunity = OpportunityEvent {
+                    opportunity_id,
+                    run_id: event.run_id.clone(),
+                    strategy_id: self.strategy_id.clone(),
+                    market_id: exit_leg.market_id.clone(),
+                    edge_bps,
+                    confidence: exit_prob.min(Decimal::new(100, 2)),
+                    reason: format!(
+                        "closeout-prob exit prob={} threshold={} entry_price={} exit_price={} edge_after_fee={}bps",
+                        exit_prob.round_dp(6),
+                        self.probability_exit.round_dp(2),
+                        position.entry_price.round_dp(6),
+                        exit_price.round_dp(6),
+                        edge_bps
+                    ),
+                    inputs: serde_json::json!({
+                        "event_id": event.event_id,
+                        "run_id": event.run_id,
+                        "strategy_version": "closeout_prob_v1",
+                        "pair": {
+                            "market_ids": [leg_a.market_id, leg_b.market_id],
+                            "dominant_market_id": dominant_leg.market_id,
+                            "hedge_market_id": hedge_leg.market_id,
+                            "prob_leg_a": prob_leg_a,
+                            "prob_leg_b": prob_leg_b,
+                            "dominant_prob": dominant_prob,
+                            "hedge_prob": hedge_prob,
+                            "end_ts_ms": end_ts_ms,
+                            "time_to_end_ms": time_to_end_ms,
+                        },
+                        "position": {
+                            "opened_ts_ms": position.opened_ts_ms,
+                            "entry_price": position.entry_price,
+                            "closeout_end_ts_ms": position.closeout_end_ts_ms,
+                        },
+                        "market_snapshot": {
+                            "best_bid": exit_leg.best_bid,
+                            "best_ask": exit_leg.best_ask,
+                            "bid_size": exit_leg.bid_size,
+                            "ask_size": exit_leg.ask_size,
+                        },
+                        "signal": {
+                            "side": "sell",
+                            "entry_price": exit_price,
+                            "target_price": self.assumed_probability,
+                            "gross_edge_bps": gross_edge_bps,
+                            "edge_after_fee_bps": edge_bps,
+                            "suggested_size": position.suggested_size,
+                            "ttl_ms": self.default_ttl_ms,
+                        },
+                        "strategy_params": {
+                            "assumed_probability": self.assumed_probability,
+                            "entry_probability_min": self.probability_entry_min,
+                            "entry_probability_max": self.probability_entry_max,
+                            "exit_probability": self.probability_exit,
+                            "closeout_window_ms": self.closeout_window_ms,
+                            "fee_bps": self.fee_bps,
+                        },
+                    }),
+                    ts_decision_ms: now_ms(),
+                };
+
+                return Ok(vec![opportunity]);
+            }
+        }
+
+        if dominant_prob <= self.probability_entry_min
+            || dominant_prob >= self.probability_entry_max
+        {
+            return Ok(Vec::new());
+        }
+        if self.active_positions.contains_key(&dominant_leg.market_id)
+            || self.completed_markets.contains(&dominant_leg.market_id)
+        {
+            return Ok(Vec::new());
+        }
+        let gross_edge = self.assumed_probability - dominant_leg.best_ask;
+        let raw_edge =
+            self.assumed_probability - (dominant_leg.best_ask * (Decimal::ONE + fee_rate));
+        if raw_edge <= Decimal::ZERO {
+            return Ok(Vec::new());
+        }
+
+        let gross_edge_bps = (gross_edge * Decimal::new(10_000, 0))
+            .round_dp(0)
+            .to_i64()
+            .unwrap_or(0);
+        let edge_bps = (raw_edge * Decimal::new(10_000, 0))
+            .round_dp(0)
+            .to_i64()
+            .unwrap_or(0);
+        let suggested_size = Decimal::ONE;
+        let confidence = dominant_prob.min(Decimal::new(99, 2));
+        let opportunity_id = self.next_opportunity_id();
+
+        debug!(
+            event_id = %event.event_id,
+            strategy_id = %self.strategy_id,
+            dominant_market_id = %dominant_leg.market_id,
+            dominant_prob = %dominant_prob.round_dp(6),
+            dominant_best_ask = %dominant_leg.best_ask,
+            hedge_market_id = %hedge_leg.market_id,
+            hedge_prob = %hedge_prob.round_dp(6),
+            time_to_end_ms,
+            edge_bps,
+            "closeout probability strategy evaluated market pair"
+        );
+
+        let opportunity = OpportunityEvent {
+            opportunity_id: opportunity_id.clone(),
+            run_id: event.run_id.clone(),
+            strategy_id: self.strategy_id.clone(),
+            market_id: dominant_leg.market_id.clone(),
+            edge_bps,
+            confidence,
+            reason: format!(
+                "closeout-prob entry dominant_prob={} range=({}, {}) edge_after_fee={}bps",
+                dominant_prob.round_dp(6),
+                self.probability_entry_min.round_dp(2),
+                self.probability_entry_max.round_dp(2),
+                edge_bps,
+            ),
+            inputs: serde_json::json!({
+                "event_id": event.event_id,
+                "run_id": event.run_id,
+                "strategy_version": "closeout_prob_v1",
+                "pair": {
+                    "market_ids": [leg_a.market_id, leg_b.market_id],
+                    "dominant_market_id": dominant_leg.market_id,
+                    "hedge_market_id": hedge_leg.market_id,
+                    "prob_leg_a": prob_leg_a,
+                    "prob_leg_b": prob_leg_b,
+                    "dominant_prob": dominant_prob,
+                    "hedge_prob": hedge_prob,
+                    "end_ts_ms": end_ts_ms,
+                    "time_to_end_ms": time_to_end_ms,
+                },
+                "legs": [
+                    {
+                        "market_id": leg_a.market_id,
+                        "best_bid": leg_a.best_bid,
+                        "best_ask": leg_a.best_ask,
+                        "bid_size": leg_a.bid_size,
+                        "ask_size": leg_a.ask_size,
+                        "event_id": leg_a.event_id,
+                        "ts_event_ms": leg_a.ts_event_ms,
+                    },
+                    {
+                        "market_id": leg_b.market_id,
+                        "best_bid": leg_b.best_bid,
+                        "best_ask": leg_b.best_ask,
+                        "bid_size": leg_b.bid_size,
+                        "ask_size": leg_b.ask_size,
+                        "event_id": leg_b.event_id,
+                        "ts_event_ms": leg_b.ts_event_ms,
+                    }
+                ],
+                "market_snapshot": {
+                    "best_bid": dominant_leg.best_bid,
+                    "best_ask": dominant_leg.best_ask,
+                    "bid_size": dominant_leg.bid_size,
+                    "ask_size": dominant_leg.ask_size,
+                },
+                "signal": {
+                    "side": "buy",
+                    "entry_price": dominant_leg.best_ask,
+                    "target_price": self.assumed_probability,
+                    "gross_edge_bps": gross_edge_bps,
+                    "edge_after_fee_bps": edge_bps,
+                    "suggested_size": suggested_size,
+                    "ttl_ms": self.default_ttl_ms,
+                },
+                "strategy_params": {
+                    "assumed_probability": self.assumed_probability,
+                    "entry_probability_min": self.probability_entry_min,
+                    "entry_probability_max": self.probability_entry_max,
+                    "exit_probability": self.probability_exit,
+                    "closeout_window_ms": self.closeout_window_ms,
+                    "fee_bps": self.fee_bps,
+                },
+            }),
+            ts_decision_ms: now_ms(),
+        };
+
+        self.active_positions.insert(
+            dominant_leg.market_id.clone(),
+            CloseoutPosition {
+                entry_price: dominant_leg.best_ask,
+                suggested_size,
+                opened_ts_ms: event.ts_event_ms,
+                closeout_end_ts_ms: end_ts_ms,
+            },
+        );
+
+        Ok(vec![opportunity])
+    }
+}
+
 pub fn build_builtin_strategy(
     strategy_id: &str,
     min_edge_bps: i64,
     fee_bps: i64,
     market_ids: &[String],
+    build_options: &StrategyBuildOptions,
 ) -> Result<BoxedStrategy, StrategyError> {
     match strategy_id {
         "placeholder_v1" | "book_edge_v1" => Ok(Box::new(BookEdgeStrategy::new(
@@ -693,6 +1104,12 @@ pub fn build_builtin_strategy(
             min_edge_bps,
             fee_bps,
             market_ids,
+        )?)),
+        "closeout_prob_v1" => Ok(Box::new(CloseoutProbStrategy::new(
+            strategy_id.to_string(),
+            fee_bps,
+            market_ids,
+            &build_options.closeout_end_ts_ms,
         )?)),
         _ => Err(StrategyError::InvalidInput(format!(
             "unknown built-in strategy id: {strategy_id}"
@@ -904,6 +1321,7 @@ mod tests {
             1,
             0,
             &["m1".to_string()],
+            &StrategyBuildOptions::default(),
         )
         .expect("strategy engine should build");
         let event = MarketEvent {
@@ -945,6 +1363,7 @@ mod tests {
             1,
             0,
             &["m1".to_string()],
+            &StrategyBuildOptions::default(),
         ) {
             Ok(_) => panic!("unknown strategy id should fail"),
             Err(err) => err,
@@ -1148,5 +1567,520 @@ mod tests {
         let err = ComplementArbStrategy::new("complement_arb_v1", 1, 0, &["only-one".to_string()])
             .expect_err("missing second market id should fail");
         assert!(err.to_string().contains("requires at least two market ids"));
+    }
+
+    #[test]
+    fn closeout_prob_strategy_emits_when_inside_window_and_probability_above_threshold() {
+        let mut end_ts_map = std::collections::HashMap::new();
+        end_ts_map.insert("yes-token".to_string(), 2 * 60 * 60 * 1_000);
+        end_ts_map.insert("no-token".to_string(), 2 * 60 * 60 * 1_000);
+
+        let mut strategy = CloseoutProbStrategy::new(
+            "closeout_prob_v1",
+            0,
+            &["yes-token".to_string(), "no-token".to_string()],
+            &end_ts_map,
+        )
+        .expect("strategy should build");
+
+        let yes = MarketEvent {
+            event_id: "yes-1".to_string(),
+            run_id: "run1".to_string(),
+            source: DataSource::Ws,
+            market_id: "yes-token".to_string(),
+            outcome_id: Some("yes".to_string()),
+            best_bid: Some(Decimal::new(81, 2)),
+            best_ask: Some(Decimal::new(82, 2)),
+            last_trade: None,
+            bid_size: Some(Decimal::new(20, 0)),
+            ask_size: Some(Decimal::new(20, 0)),
+            book_bids: vec![],
+            book_asks: vec![],
+            source_seq: Some(1),
+            recovery_applied: false,
+            ts_event_ms: 30 * 60 * 1_000,
+            ts_ingest_ms: 30 * 60 * 1_000 + 10,
+        };
+        let no = MarketEvent {
+            event_id: "no-1".to_string(),
+            run_id: "run1".to_string(),
+            source: DataSource::Ws,
+            market_id: "no-token".to_string(),
+            outcome_id: Some("no".to_string()),
+            best_bid: Some(Decimal::new(17, 2)),
+            best_ask: Some(Decimal::new(18, 2)),
+            last_trade: None,
+            bid_size: Some(Decimal::new(15, 0)),
+            ask_size: Some(Decimal::new(15, 0)),
+            book_bids: vec![],
+            book_asks: vec![],
+            source_seq: Some(2),
+            recovery_applied: false,
+            ts_event_ms: 30 * 60 * 1_000 + 100,
+            ts_ingest_ms: 30 * 60 * 1_000 + 110,
+        };
+
+        let first = strategy
+            .on_market_event(
+                &yes,
+                &StrategyContext {
+                    run_id: "run1".to_string(),
+                },
+            )
+            .expect("first leg should succeed");
+        assert!(first.is_empty(), "single leg should not emit");
+
+        let second = strategy
+            .on_market_event(
+                &no,
+                &StrategyContext {
+                    run_id: "run1".to_string(),
+                },
+            )
+            .expect("second leg should succeed");
+        assert_eq!(second.len(), 1);
+        assert_eq!(second[0].strategy_id, "closeout_prob_v1");
+        assert_eq!(second[0].market_id, "yes-token");
+        assert!(second[0].edge_bps > 0);
+    }
+
+    #[test]
+    fn closeout_prob_strategy_no_op_when_probability_below_threshold() {
+        let mut end_ts_map = std::collections::HashMap::new();
+        end_ts_map.insert("yes-token".to_string(), 2 * 60 * 60 * 1_000);
+        end_ts_map.insert("no-token".to_string(), 2 * 60 * 60 * 1_000);
+        let mut strategy = CloseoutProbStrategy::new(
+            "closeout_prob_v1",
+            0,
+            &["yes-token".to_string(), "no-token".to_string()],
+            &end_ts_map,
+        )
+        .expect("strategy should build");
+
+        let yes = MarketEvent {
+            event_id: "yes-1".to_string(),
+            run_id: "run1".to_string(),
+            source: DataSource::Ws,
+            market_id: "yes-token".to_string(),
+            outcome_id: Some("yes".to_string()),
+            best_bid: Some(Decimal::new(53, 2)),
+            best_ask: Some(Decimal::new(54, 2)),
+            last_trade: None,
+            bid_size: Some(Decimal::new(20, 0)),
+            ask_size: Some(Decimal::new(20, 0)),
+            book_bids: vec![],
+            book_asks: vec![],
+            source_seq: Some(1),
+            recovery_applied: false,
+            ts_event_ms: 30 * 60 * 1_000,
+            ts_ingest_ms: 30 * 60 * 1_000 + 10,
+        };
+        let no = MarketEvent {
+            event_id: "no-1".to_string(),
+            run_id: "run1".to_string(),
+            source: DataSource::Ws,
+            market_id: "no-token".to_string(),
+            outcome_id: Some("no".to_string()),
+            best_bid: Some(Decimal::new(46, 2)),
+            best_ask: Some(Decimal::new(47, 2)),
+            last_trade: None,
+            bid_size: Some(Decimal::new(15, 0)),
+            ask_size: Some(Decimal::new(15, 0)),
+            book_bids: vec![],
+            book_asks: vec![],
+            source_seq: Some(2),
+            recovery_applied: false,
+            ts_event_ms: 30 * 60 * 1_000 + 100,
+            ts_ingest_ms: 30 * 60 * 1_000 + 110,
+        };
+
+        let _ = strategy
+            .on_market_event(
+                &yes,
+                &StrategyContext {
+                    run_id: "run1".to_string(),
+                },
+            )
+            .expect("first leg should succeed");
+        let out = strategy
+            .on_market_event(
+                &no,
+                &StrategyContext {
+                    run_id: "run1".to_string(),
+                },
+            )
+            .expect("second leg should succeed");
+        assert!(
+            out.is_empty(),
+            "dominant leg probability should be below 0.8"
+        );
+    }
+
+    #[test]
+    fn closeout_prob_strategy_no_op_when_outside_closeout_window() {
+        let mut end_ts_map = std::collections::HashMap::new();
+        end_ts_map.insert("yes-token".to_string(), 5 * 60 * 60 * 1_000);
+        end_ts_map.insert("no-token".to_string(), 5 * 60 * 60 * 1_000);
+        let mut strategy = CloseoutProbStrategy::new(
+            "closeout_prob_v1",
+            0,
+            &["yes-token".to_string(), "no-token".to_string()],
+            &end_ts_map,
+        )
+        .expect("strategy should build");
+
+        let yes = MarketEvent {
+            event_id: "yes-1".to_string(),
+            run_id: "run1".to_string(),
+            source: DataSource::Ws,
+            market_id: "yes-token".to_string(),
+            outcome_id: Some("yes".to_string()),
+            best_bid: Some(Decimal::new(81, 2)),
+            best_ask: Some(Decimal::new(82, 2)),
+            last_trade: None,
+            bid_size: Some(Decimal::new(20, 0)),
+            ask_size: Some(Decimal::new(20, 0)),
+            book_bids: vec![],
+            book_asks: vec![],
+            source_seq: Some(1),
+            recovery_applied: false,
+            ts_event_ms: 30 * 60 * 1_000,
+            ts_ingest_ms: 30 * 60 * 1_000 + 10,
+        };
+        let no = MarketEvent {
+            event_id: "no-1".to_string(),
+            run_id: "run1".to_string(),
+            source: DataSource::Ws,
+            market_id: "no-token".to_string(),
+            outcome_id: Some("no".to_string()),
+            best_bid: Some(Decimal::new(17, 2)),
+            best_ask: Some(Decimal::new(18, 2)),
+            last_trade: None,
+            bid_size: Some(Decimal::new(15, 0)),
+            ask_size: Some(Decimal::new(15, 0)),
+            book_bids: vec![],
+            book_asks: vec![],
+            source_seq: Some(2),
+            recovery_applied: false,
+            ts_event_ms: 30 * 60 * 1_000 + 100,
+            ts_ingest_ms: 30 * 60 * 1_000 + 110,
+        };
+
+        let _ = strategy
+            .on_market_event(
+                &yes,
+                &StrategyContext {
+                    run_id: "run1".to_string(),
+                },
+            )
+            .expect("first leg should succeed");
+        let out = strategy
+            .on_market_event(
+                &no,
+                &StrategyContext {
+                    run_id: "run1".to_string(),
+                },
+            )
+            .expect("second leg should succeed");
+        assert!(out.is_empty(), "outside 2h closeout window should be no-op");
+    }
+
+    #[test]
+    fn closeout_prob_strategy_no_op_when_post_fee_edge_not_positive() {
+        let mut end_ts_map = std::collections::HashMap::new();
+        end_ts_map.insert("yes-token".to_string(), 2 * 60 * 60 * 1_000);
+        end_ts_map.insert("no-token".to_string(), 2 * 60 * 60 * 1_000);
+        let mut strategy = CloseoutProbStrategy::new(
+            "closeout_prob_v1",
+            20,
+            &["yes-token".to_string(), "no-token".to_string()],
+            &end_ts_map,
+        )
+        .expect("strategy should build");
+
+        let yes = MarketEvent {
+            event_id: "yes-1".to_string(),
+            run_id: "run1".to_string(),
+            source: DataSource::Ws,
+            market_id: "yes-token".to_string(),
+            outcome_id: Some("yes".to_string()),
+            best_bid: Some(Decimal::new(99, 3)),
+            best_ask: Some(Decimal::new(999, 3)),
+            last_trade: None,
+            bid_size: Some(Decimal::new(20, 0)),
+            ask_size: Some(Decimal::new(20, 0)),
+            book_bids: vec![],
+            book_asks: vec![],
+            source_seq: Some(1),
+            recovery_applied: false,
+            ts_event_ms: 30 * 60 * 1_000,
+            ts_ingest_ms: 30 * 60 * 1_000 + 10,
+        };
+        let no = MarketEvent {
+            event_id: "no-1".to_string(),
+            run_id: "run1".to_string(),
+            source: DataSource::Ws,
+            market_id: "no-token".to_string(),
+            outcome_id: Some("no".to_string()),
+            best_bid: Some(Decimal::new(5, 4)),
+            best_ask: Some(Decimal::new(1, 3)),
+            last_trade: None,
+            bid_size: Some(Decimal::new(15, 0)),
+            ask_size: Some(Decimal::new(15, 0)),
+            book_bids: vec![],
+            book_asks: vec![],
+            source_seq: Some(2),
+            recovery_applied: false,
+            ts_event_ms: 30 * 60 * 1_000 + 100,
+            ts_ingest_ms: 30 * 60 * 1_000 + 110,
+        };
+
+        let _ = strategy
+            .on_market_event(
+                &yes,
+                &StrategyContext {
+                    run_id: "run1".to_string(),
+                },
+            )
+            .expect("first leg should succeed");
+        let out = strategy
+            .on_market_event(
+                &no,
+                &StrategyContext {
+                    run_id: "run1".to_string(),
+                },
+            )
+            .expect("second leg should succeed");
+        assert!(out.is_empty(), "post-fee edge <= 0 should be no-op");
+    }
+
+    #[test]
+    fn closeout_prob_strategy_no_op_when_probability_above_entry_ceiling() {
+        let mut end_ts_map = std::collections::HashMap::new();
+        end_ts_map.insert("yes-token".to_string(), 2 * 60 * 60 * 1_000);
+        end_ts_map.insert("no-token".to_string(), 2 * 60 * 60 * 1_000);
+        let mut strategy = CloseoutProbStrategy::new(
+            "closeout_prob_v1",
+            0,
+            &["yes-token".to_string(), "no-token".to_string()],
+            &end_ts_map,
+        )
+        .expect("strategy should build");
+
+        let yes = MarketEvent {
+            event_id: "yes-hi-1".to_string(),
+            run_id: "run1".to_string(),
+            source: DataSource::Ws,
+            market_id: "yes-token".to_string(),
+            outcome_id: Some("yes".to_string()),
+            best_bid: Some(Decimal::new(984, 3)),
+            best_ask: Some(Decimal::new(985, 3)),
+            last_trade: None,
+            bid_size: Some(Decimal::new(10, 0)),
+            ask_size: Some(Decimal::new(10, 0)),
+            book_bids: vec![],
+            book_asks: vec![],
+            source_seq: Some(1),
+            recovery_applied: false,
+            ts_event_ms: 30 * 60 * 1_000,
+            ts_ingest_ms: 30 * 60 * 1_000 + 10,
+        };
+        let no = MarketEvent {
+            event_id: "no-hi-1".to_string(),
+            run_id: "run1".to_string(),
+            source: DataSource::Ws,
+            market_id: "no-token".to_string(),
+            outcome_id: Some("no".to_string()),
+            best_bid: Some(Decimal::new(14, 3)),
+            best_ask: Some(Decimal::new(15, 3)),
+            last_trade: None,
+            bid_size: Some(Decimal::new(10, 0)),
+            ask_size: Some(Decimal::new(10, 0)),
+            book_bids: vec![],
+            book_asks: vec![],
+            source_seq: Some(2),
+            recovery_applied: false,
+            ts_event_ms: 30 * 60 * 1_000 + 100,
+            ts_ingest_ms: 30 * 60 * 1_000 + 110,
+        };
+
+        let _ = strategy
+            .on_market_event(
+                &yes,
+                &StrategyContext {
+                    run_id: "run1".to_string(),
+                },
+            )
+            .expect("first leg should succeed");
+        let out = strategy
+            .on_market_event(
+                &no,
+                &StrategyContext {
+                    run_id: "run1".to_string(),
+                },
+            )
+            .expect("second leg should succeed");
+        assert!(
+            out.is_empty(),
+            "dominant probability >= 0.98 should not enter"
+        );
+    }
+
+    #[test]
+    fn closeout_prob_strategy_emits_early_exit_and_no_reentry_on_same_market() {
+        let mut end_ts_map = std::collections::HashMap::new();
+        end_ts_map.insert("yes-token".to_string(), 2 * 60 * 60 * 1_000);
+        end_ts_map.insert("no-token".to_string(), 2 * 60 * 60 * 1_000);
+        let mut strategy = CloseoutProbStrategy::new(
+            "closeout_prob_v1",
+            0,
+            &["yes-token".to_string(), "no-token".to_string()],
+            &end_ts_map,
+        )
+        .expect("strategy should build");
+
+        let yes_entry = MarketEvent {
+            event_id: "yes-entry".to_string(),
+            run_id: "run1".to_string(),
+            source: DataSource::Ws,
+            market_id: "yes-token".to_string(),
+            outcome_id: Some("yes".to_string()),
+            best_bid: Some(Decimal::new(81, 2)),
+            best_ask: Some(Decimal::new(82, 2)),
+            last_trade: None,
+            bid_size: Some(Decimal::new(20, 0)),
+            ask_size: Some(Decimal::new(20, 0)),
+            book_bids: vec![],
+            book_asks: vec![],
+            source_seq: Some(1),
+            recovery_applied: false,
+            ts_event_ms: 30 * 60 * 1_000,
+            ts_ingest_ms: 30 * 60 * 1_000 + 10,
+        };
+        let no_entry = MarketEvent {
+            event_id: "no-entry".to_string(),
+            run_id: "run1".to_string(),
+            source: DataSource::Ws,
+            market_id: "no-token".to_string(),
+            outcome_id: Some("no".to_string()),
+            best_bid: Some(Decimal::new(17, 2)),
+            best_ask: Some(Decimal::new(18, 2)),
+            last_trade: None,
+            bid_size: Some(Decimal::new(20, 0)),
+            ask_size: Some(Decimal::new(20, 0)),
+            book_bids: vec![],
+            book_asks: vec![],
+            source_seq: Some(2),
+            recovery_applied: false,
+            ts_event_ms: 30 * 60 * 1_000 + 100,
+            ts_ingest_ms: 30 * 60 * 1_000 + 110,
+        };
+        let no_exit = MarketEvent {
+            event_id: "no-exit".to_string(),
+            run_id: "run1".to_string(),
+            source: DataSource::Ws,
+            market_id: "no-token".to_string(),
+            outcome_id: Some("no".to_string()),
+            best_bid: Some(Decimal::new(3, 3)),
+            best_ask: Some(Decimal::new(7, 3)),
+            last_trade: None,
+            bid_size: Some(Decimal::new(20, 0)),
+            ask_size: Some(Decimal::new(20, 0)),
+            book_bids: vec![],
+            book_asks: vec![],
+            source_seq: Some(3),
+            recovery_applied: false,
+            ts_event_ms: 30 * 60 * 1_000 + 200,
+            ts_ingest_ms: 30 * 60 * 1_000 + 210,
+        };
+        let yes_reentry = MarketEvent {
+            event_id: "yes-reentry".to_string(),
+            run_id: "run1".to_string(),
+            source: DataSource::Ws,
+            market_id: "yes-token".to_string(),
+            outcome_id: Some("yes".to_string()),
+            best_bid: Some(Decimal::new(87, 2)),
+            best_ask: Some(Decimal::new(88, 2)),
+            last_trade: None,
+            bid_size: Some(Decimal::new(20, 0)),
+            ask_size: Some(Decimal::new(20, 0)),
+            book_bids: vec![],
+            book_asks: vec![],
+            source_seq: Some(4),
+            recovery_applied: false,
+            ts_event_ms: 30 * 60 * 1_000 + 300,
+            ts_ingest_ms: 30 * 60 * 1_000 + 310,
+        };
+        let no_reentry = MarketEvent {
+            event_id: "no-reentry".to_string(),
+            run_id: "run1".to_string(),
+            source: DataSource::Ws,
+            market_id: "no-token".to_string(),
+            outcome_id: Some("no".to_string()),
+            best_bid: Some(Decimal::new(11, 2)),
+            best_ask: Some(Decimal::new(12, 2)),
+            last_trade: None,
+            bid_size: Some(Decimal::new(20, 0)),
+            ask_size: Some(Decimal::new(20, 0)),
+            book_bids: vec![],
+            book_asks: vec![],
+            source_seq: Some(5),
+            recovery_applied: false,
+            ts_event_ms: 30 * 60 * 1_000 + 320,
+            ts_ingest_ms: 30 * 60 * 1_000 + 330,
+        };
+
+        let _ = strategy
+            .on_market_event(
+                &yes_entry,
+                &StrategyContext {
+                    run_id: "run1".to_string(),
+                },
+            )
+            .expect("first leg should succeed");
+        let entry = strategy
+            .on_market_event(
+                &no_entry,
+                &StrategyContext {
+                    run_id: "run1".to_string(),
+                },
+            )
+            .expect("second leg should emit entry");
+        assert_eq!(entry.len(), 1);
+        assert_eq!(entry[0].market_id, "yes-token");
+        assert_eq!(entry[0].inputs["signal"]["side"], "buy");
+
+        let exit = strategy
+            .on_market_event(
+                &no_exit,
+                &StrategyContext {
+                    run_id: "run1".to_string(),
+                },
+            )
+            .expect("exit leg should emit early sell");
+        assert_eq!(exit.len(), 1);
+        assert_eq!(exit[0].market_id, "yes-token");
+        assert_eq!(exit[0].inputs["signal"]["side"], "sell");
+
+        let _ = strategy
+            .on_market_event(
+                &yes_reentry,
+                &StrategyContext {
+                    run_id: "run1".to_string(),
+                },
+            )
+            .expect("reentry warmup should succeed");
+        let blocked_reentry = strategy
+            .on_market_event(
+                &no_reentry,
+                &StrategyContext {
+                    run_id: "run1".to_string(),
+                },
+            )
+            .expect("reentry check should succeed");
+        assert!(
+            blocked_reentry.is_empty(),
+            "same market should not re-enter after one completed trade"
+        );
     }
 }

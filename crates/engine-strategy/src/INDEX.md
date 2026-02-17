@@ -5,4 +5,4 @@
 
 | 成员 | 地位 | 功能 |
 | --- | --- | --- |
-| [lib.rs](lib.rs) | 策略实现 | 提供 `MarketStateStore` 聚合行情状态（快照+增量）、可插拔 `StrategyEngine`（按策略 ID 构建），以及 `BookEdgeStrategy` 与 `ComplementArbStrategy`（成对市场 implied cost 互补套利机会检测，并输出 `signal.bundle_legs` / `bundle` 供多腿 paper 执行） |
+| [lib.rs](lib.rs) | 策略实现 | 提供 `MarketStateStore` 聚合行情状态（快照+增量）、可插拔 `StrategyEngine`（按策略 ID 构建，支持 `StrategyBuildOptions` 注入策略构建期元数据），以及 `BookEdgeStrategy`、`ComplementArbStrategy`、`CloseoutProbStrategy`（2h 尾盘 + `0.8 < dominant implied probability < 0.98` 入场 + `p_est=1` 扣费后正边际 + `>=0.99` 提前止盈卖出） |

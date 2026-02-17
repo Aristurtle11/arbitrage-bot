@@ -18,11 +18,16 @@
 - 当前已落地机会检测框架基线（`AB-003`）：`StrategyEngine` 支持按策略 ID 插拔并聚合输出 `OpportunityEvent`，内置 `placeholder_v1`。
 - 当前已落地策略 v1（`AB-015`）：`book_edge_v1` 基于盘口 bid/ask/size 生成可执行机会字段（entry/target/edge_after_fee/suggested_size/ttl），并兼容 `placeholder_v1` 别名。
 - 当前已落地套利策略基线（`AB-020`）：`complement_arb_v1` 基于成对市场的 implied cost（YES ask + NO ask + fee）识别互补套利机会并输出可回放机会字段。
+- 当前已落地尾盘高胜率策略基线（`AB-025`）：`closeout_prob_v1` 在 `time_to_end<=2h`、`0.8 < dominant leg implied probability < 0.98`、且 `p_est=1` 扣费后正边际时发出单腿机会信号，并在概率 `>=0.99` 时发出提前止盈卖出信号。
+- 当前已落地 closeout 自动选盘集成（`AB-026`）：`--market-select-mode auto` 在 `closeout_prob_v1` 下可按 2h closeout 窗口与 dominant 概率筛选候选并自动切换 active pair；扫描通道支持分页覆盖 2h 窗口并对 `/book` 请求执行重试退避。
+- 当前已补齐 closeout 持仓止盈闭环：app 内新增独立持仓监控协程，仅在 buy fill 后登记仓位并独立轮询持仓腿概率，在 `p>=0.99` 或到期时发出 sell 机会；卖单终态会回写仓位，避免 auto 切盘导致止盈漏触发。
+- 当前已落地外置结算对账基线（`AB-027`）：`reconcile-settlement.sh` 可基于机会/执行事件回放持仓、拉取赢家 token 并核算 settled PnL（含 pending/lookup_error 分类）。
 - 当前已落地多腿执行基线（`AB-021`）：paper execution 支持解析 `signal.bundle_legs` 并输出 leg + bundle 确定性执行时间线，风控同步支持 leg/bundle 双层校验。
 - 当前已落地互补候选扫描工具（`AB-022`）：`scan-complement-candidates.sh` 可基于公开 Gamma + CLOB /book 批量输出 `edge_bps/implied_cost` 候选 market 列表，减少手工盲选。
-- 当前已落地 App 内候选池自动管理（`AB-023`）：`--market-select-mode auto` 可在运行时并发扫描候选、自动选择/切换互补 market pair，并保持交易主链路持续运行。
-- 当前已落地最小风控基线（`AB-016`）：`RiskGuard` 在执行前执行单笔上限/总敞口/冷却窗口/拒单熔断检查，拒绝时输出 `RISK_*` 机器码并持久化回放。
+- 当前已落地 App 内候选池自动管理（`AB-023`）：`--market-select-mode auto` 可在运行时并发扫描候选、自动选择/切换 active pair，并保持交易主链路持续运行。
+- 当前已落地最小风控基线（`AB-016`）：`RiskGuard` 在执行前执行单笔上限/总敞口/冷却窗口/重入锁/拒单熔断检查，并维护 paper 资金池（默认 50）实现“余额不足停单、卖出回款后继续下单”；拒绝时输出 `RISK_*` 机器码并持久化回放。
 - 当前已落地 book-driven paper execution（`AB-017`）：执行结果由 `OpportunityEvent.inputs` 的盘口输入驱动，支持 partial fill + timeout/cancel，并保持确定性执行事件时间线。
+- 当前已补充 execution 事件追踪字段：`ExecutionEvent` 现可直接携带 `opportunity_id/strategy_id/market_id/market_slug`，低延迟模式下无需回看机会事件即可定位成交所属市场。
 - 当前已落地外置交易行为观测（`AB-018`）：`report-trade-activity.sh` 输出文本 + JSON 统计报告，可在 runbook 中按样例输入执行手动 smoke 校验。
 - 当前已落地运行双模式基线：`low-latency`（默认，低 I/O）与 `debug-replay`（全链路回放），用于分离实盘运行与调试排障。
 - 当前已补充运行上限语义：`--max-events -1` 表示无限运行，正整数表示处理条数上限后退出。
@@ -30,7 +35,7 @@
 - 当前已收敛运行边界：`app` 默认低噪音日志，交易行为观测优先基于事件存储外置统计，`scripts/check-app-boundary.sh` 作为自动边界守卫。
 - 当前已精简脚本集：移除阶段性低复用校验脚本，保留治理守卫、MVP smoke、交易行为报告与候选扫描核心脚本。
 - 当前 PS-4 执行进度：`AB-015/AB-016/AB-017/AB-018` 已完成。
-- 当前 PS-5 执行进度：`AB-020/AB-021/AB-022/AB-023` 已完成，正在推进真实行情严格阈值机会密度与 paper 盈亏验证。
+- 当前 PS-5 执行进度：`AB-020/AB-021/AB-022/AB-023/AB-025/AB-026/AB-027` 已完成，正在推进真实行情严格阈值机会密度与 paper 盈亏验证。
 - 当前已登记 post-paper 策略硬化待办（`AB-024`）：互补腿身份校验、跨腿时序约束、paper 成交模型偏差校准、bundle 非原子风险评估与覆盖率改进，计划在 14 天 paper 结果评审后启动。
 
 | 成员 | 地位 | 功能 |

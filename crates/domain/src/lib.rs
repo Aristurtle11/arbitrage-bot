@@ -113,6 +113,14 @@ pub enum ExecutionStatus {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ExecutionEvent {
     pub execution_event_id: String,
+    #[serde(default)]
+    pub opportunity_id: String,
+    #[serde(default)]
+    pub strategy_id: String,
+    #[serde(default)]
+    pub market_id: MarketId,
+    #[serde(default)]
+    pub market_slug: Option<String>,
     pub order_id: String,
     pub order_size: Decimal,
     pub status: ExecutionStatus,

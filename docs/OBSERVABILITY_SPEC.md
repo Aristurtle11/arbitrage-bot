@@ -64,6 +64,12 @@ MVP 以结构化日志为核心，指标为最小集合。
 - `candidate_pool_switch_applied`
 - `candidate_pool_scan_failed`
 
+当启用 `closeout_prob_v1` 时，SHOULD 额外输出以下持仓监控事件：
+- `closeout_monitor_exit_signal_emitted`
+- `closeout_monitor_book_fetch_failed`
+- `closeout_exit_skipped_no_position`
+- `closeout_monitor_stopped`
+
 ## 5. Minimal Metrics (MVP)
 | Metric | Type | Description |
 | --- | --- | --- |

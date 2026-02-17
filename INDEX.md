@@ -4,7 +4,7 @@
 - 本文件是项目根目录的结构索引，用于声明当前成员及其职责位置。
 - 任何根目录成员变更都需要在同一提交中同步更新本文件。
 - 项目业务目标与边界以 `docs/PROJECT_CHARTER.md` 为唯一真理来源。
-- 当前根目录已支持 mock 与真实 Polymarket endpoint adapter 的运行命令，支持 `--market-slug` 自动解析 token ids、`--strategies` 策略插件启用，并包含 AB-013 数据闸门、AB-015 策略可执行字段、AB-016 执行前风险守卫、AB-017 book-driven paper execution、AB-018 外置交易行为观测报告、`--run-mode low-latency|debug-replay` 双模式运行基线、AB-019 严格字段门禁与数据完整性阈值告警、AB-020 互补套利策略基线（`complement_arb_v1`）、AB-021 多腿 bundle paper execution、AB-022 候选市场扫描脚本、AB-023 App 内候选池自动管理（`--market-select-mode auto`）、AB-005 运行 smoke 校验，以及“App 主链路最小化 + 精简外置脚本集”实践说明（见 `README.md`）。
+- 当前根目录已支持 mock 与真实 Polymarket endpoint adapter 的运行命令，支持 `--market-slug` 自动解析 token ids、`--strategies` 策略插件启用，并包含 AB-013 数据闸门、AB-015 策略可执行字段、AB-016 执行前风险守卫、AB-017 book-driven paper execution、AB-018 外置交易行为观测报告、`--run-mode low-latency|debug-replay` 双模式运行基线、AB-019 严格字段门禁与数据完整性阈值告警、AB-020 互补套利策略基线（`complement_arb_v1`）、AB-021 多腿 bundle paper execution、AB-022 候选市场扫描脚本、AB-023 App 内候选池自动管理（`--market-select-mode auto`）、AB-025 尾盘高胜率策略基线（`closeout_prob_v1`）、AB-026 closeout 自动选盘集成（auto 下按 2h+概率筛候选并动态切盘）、AB-027 外置结算对账脚本（基于赢家 token 核算 settled PnL）、AB-005 运行 smoke 校验，以及“App 主链路最小化 + 精简外置脚本集”实践说明（见 `README.md`）。
 - 当前云端容器默认参数已切换为常驻运行基线（`--max-events -1`），并提供 `scripts/deploy-docker.sh` 一键构建+启动入口（兼容 `docker compose`/`docker-compose`）。
 
 | 成员 | 地位 | 功能 |
