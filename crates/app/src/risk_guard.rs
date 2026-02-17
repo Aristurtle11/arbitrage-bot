@@ -101,6 +101,64 @@ impl RiskGuard {
             .unwrap_or(OrderSide::Buy)
     }
 
+    fn parse_i64_from_json(value: &Value) -> Option<i64> {
+        if let Some(raw) = value.as_i64() {
+            return Some(raw);
+        }
+        if let Some(raw) = value.as_u64() {
+            return i64::try_from(raw).ok();
+        }
+        value.as_str().and_then(|raw| raw.parse::<i64>().ok())
+    }
+
+    fn market_close_ts_ms(opp: &OpportunityEvent, market_id: &str) -> Option<i64> {
+        let market_id = market_id.trim();
+        if market_id.is_empty() {
+            return None;
+        }
+
+        if let Some(end_ts_ms) = opp
+            .inputs
+            .get("pair")
+            .and_then(|pair| pair.get("end_ts_ms"))
+            .and_then(Self::parse_i64_from_json)
+            .filter(|value| *value > 0)
+        {
+            return Some(end_ts_ms);
+        }
+
+        opp.inputs
+            .get("runtime")
+            .and_then(|runtime| runtime.get("active_market_end_ts_ms"))
+            .and_then(|map| map.get(market_id))
+            .and_then(Self::parse_i64_from_json)
+            .filter(|value| *value > 0)
+    }
+
+    fn reject_closed_market_if_needed(
+        opp: &OpportunityEvent,
+        market_id: &str,
+        side: OrderSide,
+        now_ms: i64,
+        order_size: Decimal,
+    ) -> Option<RiskDecision> {
+        if !matches!(side, OrderSide::Buy) {
+            return None;
+        }
+        let end_ts_ms = Self::market_close_ts_ms(opp, market_id)?;
+        if now_ms < end_ts_ms {
+            return None;
+        }
+
+        Some(RiskDecision::Reject {
+            code: "RISK_MARKET_CLOSED",
+            reason: format!(
+                "market={market_id} is closed for buy (end_ts_ms={end_ts_ms}, now_ms={now_ms})"
+            ),
+            order_size,
+        })
+    }
+
     pub fn evaluate(
         &mut self,
         cfg: &RiskGuardConfig,
@@ -109,6 +167,11 @@ impl RiskGuard {
         now_ms: i64,
     ) -> RiskDecision {
         let side = Self::parse_single_side(opp);
+        if let Some(decision) =
+            Self::reject_closed_market_if_needed(opp, &opp.market_id, side, now_ms, order_size)
+        {
+            return decision;
+        }
         if cfg.circuit_breaker_rejections > 0
             && self.consecutive_rejections >= cfg.circuit_breaker_rejections
         {
@@ -277,6 +340,15 @@ impl RiskGuard {
 
             let side = Self::parse_bundle_leg_side(opp, idx);
             if matches!(side, OrderSide::Buy) {
+                if let Some(decision) = Self::reject_closed_market_if_needed(
+                    opp,
+                    &leg.market_id,
+                    side,
+                    now_ms,
+                    bundle_total_order_size,
+                ) {
+                    return decision;
+                }
                 if cfg.market_reentry_lock_ms > 0 {
                     if let Some(last_buy_ms) = self.last_buy_by_market.get(&leg.market_id) {
                         if now_ms - *last_buy_ms < cfg.market_reentry_lock_ms as i64 {
@@ -788,6 +860,66 @@ mod tests {
             RiskDecision::Reject { code, .. } => assert_eq!(code, "RISK_MARKET_REENTRY_LOCK"),
             RiskDecision::Allow { .. } => panic!("must reject market reentry lock"),
         }
+    }
+
+    #[test]
+    fn rejects_buy_when_market_is_closed_by_end_ts() {
+        let cfg = cfg();
+        let mut guard = RiskGuard::new(cfg.initial_capital);
+        let opp = OpportunityEvent {
+            opportunity_id: "opp-closed".to_string(),
+            run_id: "run-1".to_string(),
+            strategy_id: "closeout_prob_v1".to_string(),
+            market_id: "m1".to_string(),
+            edge_bps: 12,
+            confidence: Decimal::new(85, 2),
+            reason: "closed market test".to_string(),
+            inputs: serde_json::json!({
+                "signal": {
+                    "side": "buy"
+                },
+                "pair": {
+                    "end_ts_ms": 10_000
+                }
+            }),
+            ts_decision_ms: 1,
+        };
+
+        let decision = guard.evaluate(&cfg, &opp, Decimal::new(1, 0), 10_001);
+        match decision {
+            RiskDecision::Reject { code, .. } => assert_eq!(code, "RISK_MARKET_CLOSED"),
+            RiskDecision::Allow { .. } => panic!("must reject closed market buy"),
+        }
+    }
+
+    #[test]
+    fn allows_sell_even_if_market_passed_end_ts() {
+        let cfg = cfg();
+        let mut guard = RiskGuard::new(cfg.initial_capital);
+        let opp = OpportunityEvent {
+            opportunity_id: "opp-sell".to_string(),
+            run_id: "run-1".to_string(),
+            strategy_id: "closeout_prob_v1".to_string(),
+            market_id: "m1".to_string(),
+            edge_bps: 8,
+            confidence: Decimal::new(90, 2),
+            reason: "sell unwind test".to_string(),
+            inputs: serde_json::json!({
+                "signal": {
+                    "side": "sell"
+                },
+                "pair": {
+                    "end_ts_ms": 10_000
+                }
+            }),
+            ts_decision_ms: 1,
+        };
+
+        let decision = guard.evaluate(&cfg, &opp, Decimal::new(1, 0), 10_500);
+        assert!(
+            matches!(decision, RiskDecision::Allow { .. }),
+            "sell should remain allowed for unwind semantics"
+        );
     }
 
     #[test]

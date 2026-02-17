@@ -69,6 +69,8 @@ MVP 以结构化日志为核心，指标为最小集合。
 - `closeout_monitor_book_fetch_failed`
 - `closeout_exit_skipped_no_position`
 - `closeout_monitor_stopped`
+- `closed_market_raw_dropped`
+- `closed_market_unsubscribe_applied`
 
 ## 5. Minimal Metrics (MVP)
 | Metric | Type | Description |

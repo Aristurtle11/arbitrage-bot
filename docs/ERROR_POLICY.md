@@ -4,7 +4,7 @@
 - version: 0.2
 - status: draft
 - owner: dzc
-- updated_at: 2026-02-15
+- updated_at: 2026-02-17
 - source_of_truth: `docs/INTERFACE_SPEC.md`
 
 ## 1. Goal
@@ -54,6 +54,7 @@
 | `RiskLimitError` | `RISK_INSUFFICIENT_CAPITAL` | S1 | 0 | 拒绝订单并记录（余额不足） |
 | `RiskLimitError` | `RISK_COOLDOWN_ACTIVE` | S1 | 0 | 拒绝订单并记录 |
 | `RiskLimitError` | `RISK_MARKET_REENTRY_LOCK` | S1 | 0 | 拒绝订单并记录（市场重入锁） |
+| `RiskLimitError` | `RISK_MARKET_CLOSED` | S1 | 0 | 拒绝买单并记录（市场已闭盘） |
 | `RiskLimitError` | `RISK_CIRCUIT_OPEN` | S1 | 0 | 暂停新订单并记录 |
 | `ExecutionError` | `EXECUTION_INVALID_ORDER` | S1 | 0 | 拒绝订单并记录 |
 | `ExecutionError` | `EXECUTION_TIMEOUT` | S2 | 1 | 重试 1 次，失败后拒绝 |

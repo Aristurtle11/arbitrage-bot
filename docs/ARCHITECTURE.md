@@ -93,11 +93,13 @@ MVP 的重点是可追踪、可测试、可扩展，不是策略收益最大化�
   - `manual`（默认）：使用 `--market-ids` 或 `--market-slug` 固定订阅。
 - `auto`：在 app 内启用候选池扫描循环（bounded workers）；`complement_arb_v1` 走 implied-cost pair 扫描，`closeout_prob_v1` 走 2h closeout + dominant probability（`0.8 <= p < 0.98`）扫描（分页拉取并覆盖 2h 窗口全量候选，`/book` 请求带重试退避），并根据 edge improvement 动态切换 active pair。
 - 当前套利策略基线：`complement_arb_v1` 可在成对市场上识别 implied cost 互补机会；`closeout_prob_v1` 可在 `time_to_end<=2h` 且 dominant leg implied probability 位于 `(0.8, 0.98)` 时生成单腿高胜率机会（按 `p_est=1` 扣费后正边际约束）；closeout 提前止盈卖出由 app 内独立 `Closeout Position Monitor` 基于“真实成交仓位”触发（`p>=0.99` 或到期强平），避免因 active pair 切换丢失止盈观察；执行层已支持单腿与多腿 paper 事件时间线回放。
+- closeout 闭盘防护：对已过 `end_ts_ms` 的 active market，主链路 MUST 在 normalizer 前丢弃 raw 消息，并 SHOULD 在 Polymarket 模式收缩 WS 订阅移除闭盘 token；执行前风控仍以 `RISK_MARKET_CLOSED` 作为最终买单兜底。
 
 ## 6. Failure Flow (MVP)
 - WS 断线: 进入 reconnect backoff；恢复后触发 REST 补全窗口。
 - REST 超时: 按可重试策略重试；超过阈值后标记降级运行。
 - 数据异常: 丢弃非法事件并记录 `data_integrity_error`。
+- 闭盘市场消息: 对 `now_ms >= end_ts_ms` 的 active market raw 消息 MUST 丢弃；Polymarket 模式 SHOULD 尝试重连并移除闭盘 token 订阅，失败时保持“丢弃但不中断主链路”。
 - 数据异常升级: 当 1 分钟完整性错误率或连续错误数超过阈值时，MUST 触发 `data_integrity_alert_threshold_exceeded`，并可进入 `degraded_mode`。
 - 候选池扫描异常: Gamma/CLOB 扫描请求失败时 MUST 重试并记录 `candidate_pool_scan_failed`；若仍失败，MUST 保持当前 active pair 继续运行主链路。
 - Closeout 持仓监控异常: `/book` 拉取失败时 MUST 告警并跳过本轮，不得中断主链路；未成交卖单终态（cancel/expired/rejected）后 MUST 清除 pending 状态以便后续重试。

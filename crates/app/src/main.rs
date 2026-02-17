@@ -282,6 +282,12 @@ struct ComplementScanSnapshot {
 }
 
 #[derive(Debug, Clone)]
+struct AppliedCandidateUpdate {
+    candidate: ComplementScanCandidate,
+    market_end_ts_ms: HashMap<String, i64>,
+}
+
+#[derive(Debug, Clone)]
 struct ActiveMarketSelection {
     market_ids: Vec<String>,
     market_slug: Option<String>,
@@ -633,6 +639,38 @@ fn parse_ids(value: &str) -> Vec<String> {
         .collect()
 }
 
+fn normalize_market_ids(market_ids: &[String]) -> Vec<String> {
+    let mut normalized = Vec::new();
+    let mut seen = HashSet::new();
+    for market_id in market_ids {
+        let trimmed = market_id.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        if seen.insert(trimmed.to_string()) {
+            normalized.push(trimmed.to_string());
+        }
+    }
+    normalized
+}
+
+fn remaining_market_ids_after_close(
+    subscribed_market_ids: &[String],
+    closed_market_id: &str,
+) -> Vec<String> {
+    let closed_market_id = closed_market_id.trim();
+    if closed_market_id.is_empty() {
+        return normalize_market_ids(subscribed_market_ids);
+    }
+    subscribed_market_ids
+        .iter()
+        .map(String::as_str)
+        .map(str::trim)
+        .filter(|market_id| !market_id.is_empty() && *market_id != closed_market_id)
+        .map(ToString::to_string)
+        .collect()
+}
+
 fn parse_embedded_json_string_array(raw: &str, field_name: &str) -> Result<Vec<String>> {
     let parsed: Vec<String> = serde_json::from_str(raw)
         .map_err(|e| anyhow!("invalid {field_name} json string array: {e}"))?;
@@ -765,6 +803,23 @@ fn build_active_market_option_labels_value(
         option_labels.insert(market_id.clone(), value);
     }
     Value::Object(option_labels)
+}
+
+fn build_active_market_end_ts_value(
+    active_selection: &ActiveMarketSelection,
+    market_end_ts_ms: &HashMap<String, i64>,
+) -> Value {
+    let mut end_ts_values = serde_json::Map::new();
+    for market_id in &active_selection.market_ids {
+        let value = market_end_ts_ms
+            .get(market_id)
+            .copied()
+            .map(serde_json::Number::from)
+            .map(Value::Number)
+            .unwrap_or(Value::Null);
+        end_ts_values.insert(market_id.clone(), value);
+    }
+    Value::Object(end_ts_values)
 }
 
 fn active_pair_leg_for_market(
@@ -1447,6 +1502,7 @@ fn with_runtime_market_context(
     opp: &domain::OpportunityEvent,
     active_selection: &ActiveMarketSelection,
     market_option_labels: &MarketOptionLabelMap,
+    market_end_ts_ms: &HashMap<String, i64>,
 ) -> domain::OpportunityEvent {
     let mut enriched = opp.clone();
     let Some(inputs) = enriched.inputs.as_object_mut() else {
@@ -1475,6 +1531,10 @@ fn with_runtime_market_context(
         runtime_obj.insert(
             "active_market_option_labels".to_string(),
             build_active_market_option_labels_value(active_selection, market_option_labels),
+        );
+        runtime_obj.insert(
+            "active_market_end_ts_ms".to_string(),
+            build_active_market_end_ts_value(active_selection, market_end_ts_ms),
         );
     }
 
@@ -2202,8 +2262,9 @@ async fn resolve_closeout_end_ts_ms(market_ids: &[String]) -> Result<HashMap<Str
         let selected = records
             .iter()
             .find(|record| record_contains_market_id(record, &market_id))
-            .or_else(|| records.first())
-            .ok_or_else(|| anyhow!("no gamma market record returned for token_id={market_id}"))?;
+            .ok_or_else(|| {
+                anyhow!("no gamma market record matched clob_token_ids for token_id={market_id}")
+            })?;
 
         let end_date = parse_optional_string_field(selected.end_date.as_ref())
             .ok_or_else(|| anyhow!("missing endDate for token_id={market_id}"))?;
@@ -2860,7 +2921,7 @@ async fn apply_candidate_snapshot(
     ingestion: &mut IngestionRuntime,
     strategy: &mut StrategyEngine,
     market_state: &mut MarketStateStore,
-) -> Result<Option<ComplementScanCandidate>> {
+) -> Result<Option<AppliedCandidateUpdate>> {
     let top_slug = snapshot
         .candidates
         .first()
@@ -3002,7 +3063,10 @@ async fn apply_candidate_snapshot(
         "candidate_pool_switch_applied"
     );
 
-    Ok(Some(best.clone()))
+    Ok(Some(AppliedCandidateUpdate {
+        candidate: best.clone(),
+        market_end_ts_ms: strategy_build_options.closeout_end_ts_ms.clone(),
+    }))
 }
 
 fn spawn_candidate_scanner(
@@ -3426,7 +3490,12 @@ fn init_tracing() -> WorkerGuard {
     guard
 }
 
-fn build_runtime(run_id: &str, cfg: &AppConfig) -> IngestionRuntime {
+fn build_runtime_with_market_ids(
+    run_id: &str,
+    cfg: &AppConfig,
+    market_ids: &[String],
+) -> IngestionRuntime {
+    let market_ids = normalize_market_ids(market_ids);
     match cfg.source {
         MarketSource::Mock => {
             let stream = match max_events_limit(cfg.max_events) {
@@ -3435,32 +3504,26 @@ fn build_runtime(run_id: &str, cfg: &AppConfig) -> IngestionRuntime {
             }
             .with_disconnect_every(cfg.simulate_disconnect_every);
             let snapshot = MockSnapshotClient;
-            let ingestion = ResilientIngestion::new(
-                stream,
-                snapshot,
-                run_id.to_string(),
-                cfg.market_ids.clone(),
-                100,
-            );
+            let ingestion =
+                ResilientIngestion::new(stream, snapshot, run_id.to_string(), market_ids, 100);
             IngestionRuntime::Mock(Box::new(ingestion))
         }
         MarketSource::Polymarket => {
             let stream = PolymarketWsMarketStream::new(
                 run_id.to_string(),
                 cfg.market_ws_url.clone(),
-                cfg.market_ids.clone(),
+                market_ids.clone(),
             );
             let snapshot = PolymarketRestSnapshotClient::new(cfg.market_rest_url.clone());
-            let ingestion = ResilientIngestion::new(
-                stream,
-                snapshot,
-                run_id.to_string(),
-                cfg.market_ids.clone(),
-                500,
-            );
+            let ingestion =
+                ResilientIngestion::new(stream, snapshot, run_id.to_string(), market_ids, 500);
             IngestionRuntime::Polymarket(Box::new(ingestion))
         }
     }
+}
+
+fn build_runtime(run_id: &str, cfg: &AppConfig) -> IngestionRuntime {
+    build_runtime_with_market_ids(run_id, cfg, &cfg.market_ids)
 }
 
 fn max_events_limit(max_events: i64) -> Option<usize> {
@@ -3469,6 +3532,97 @@ fn max_events_limit(max_events: i64) -> Option<usize> {
     } else {
         Some(max_events as usize)
     }
+}
+
+struct ClosedMarketPruneContext<'a> {
+    run_id: &'a str,
+    cfg: &'a AppConfig,
+    active_selection: &'a mut ActiveMarketSelection,
+    ingestion: &'a mut IngestionRuntime,
+    subscribed_market_ids: &'a mut Vec<String>,
+    market_option_labels: &'a mut MarketOptionLabelMap,
+    active_market_end_ts_ms: &'a mut HashMap<String, i64>,
+}
+
+async fn prune_closed_market_subscription(
+    context: ClosedMarketPruneContext<'_>,
+    closed_market_id: &str,
+) -> bool {
+    let run_id = context.run_id;
+    let cfg = context.cfg;
+    let closed_market_id = closed_market_id.trim();
+    if closed_market_id.is_empty() {
+        return false;
+    }
+    if !matches!(cfg.source, MarketSource::Polymarket) {
+        return false;
+    }
+
+    let normalized_subscribed = normalize_market_ids(context.subscribed_market_ids);
+    if !normalized_subscribed
+        .iter()
+        .any(|market_id| market_id == closed_market_id)
+    {
+        return false;
+    }
+
+    let next_subscribed_market_ids =
+        remaining_market_ids_after_close(&normalized_subscribed, closed_market_id);
+    if next_subscribed_market_ids.is_empty() {
+        warn!(
+            event_name = "closed_market_unsubscribe_skipped",
+            run_id = %run_id,
+            closed_market_id = %closed_market_id,
+            reason = "no_remaining_market_ids",
+            subscribed_market_ids = ?normalized_subscribed,
+            "closed_market_unsubscribe_skipped"
+        );
+        return false;
+    }
+
+    let mut next_ingestion =
+        build_runtime_with_market_ids(run_id, cfg, &next_subscribed_market_ids);
+    if let Err(err) = next_ingestion.connect().await {
+        warn!(
+            event_name = "closed_market_unsubscribe_connect_failed",
+            run_id = %run_id,
+            closed_market_id = %closed_market_id,
+            next_market_ids = ?next_subscribed_market_ids,
+            error = %err,
+            "closed_market_unsubscribe_connect_failed"
+        );
+        return false;
+    }
+
+    if let Err(err) = context.ingestion.shutdown(2_000).await {
+        warn!(
+            event_name = "closed_market_unsubscribe_old_ingestion_shutdown_failed",
+            run_id = %run_id,
+            closed_market_id = %closed_market_id,
+            error = %err,
+            "closed_market_unsubscribe_old_ingestion_shutdown_failed"
+        );
+    }
+
+    *context.ingestion = next_ingestion;
+    *context.subscribed_market_ids = next_subscribed_market_ids.clone();
+    context
+        .active_selection
+        .market_ids
+        .retain(|market_id| market_id.trim() != closed_market_id);
+    context.market_option_labels.remove(closed_market_id);
+    context.active_market_end_ts_ms.remove(closed_market_id);
+
+    info!(
+        event_name = "closed_market_unsubscribe_applied",
+        run_id = %run_id,
+        closed_market_id = %closed_market_id,
+        subscribed_market_ids = ?context.subscribed_market_ids,
+        active_market_ids = ?context.active_selection.market_ids,
+        "closed_market_unsubscribe_applied"
+    );
+
+    true
 }
 
 #[tokio::main]
@@ -3492,6 +3646,8 @@ async fn main() -> Result<()> {
     let mut active_selection =
         ActiveMarketSelection::from_manual(cfg.market_ids.clone(), cfg.market_slug.clone());
     let mut market_option_labels: MarketOptionLabelMap = HashMap::new();
+    let mut subscribed_market_ids = normalize_market_ids(&cfg.market_ids);
+    let mut closed_market_unsubscribe_attempted: HashSet<String> = HashSet::new();
     let mut closeout_monitor_commands: Option<mpsc::Sender<CloseoutMonitorCommand>> = None;
     let mut closeout_monitor_opportunities: Option<mpsc::Receiver<domain::OpportunityEvent>> = None;
     let mut closeout_pending_orders: HashMap<String, CloseoutPendingOrder> = HashMap::new();
@@ -3515,6 +3671,7 @@ async fn main() -> Result<()> {
                         &resolved.outcomes,
                     );
                     cfg.market_ids = resolved.market_ids;
+                    subscribed_market_ids = normalize_market_ids(&cfg.market_ids);
                     active_selection =
                         ActiveMarketSelection::from_manual(cfg.market_ids.clone(), Some(slug));
                 } else {
@@ -3522,6 +3679,7 @@ async fn main() -> Result<()> {
                         cfg.market_ids.clone(),
                         cfg.market_slug.clone(),
                     );
+                    subscribed_market_ids = normalize_market_ids(&cfg.market_ids);
                 }
             }
             MarketSelectMode::Auto => {
@@ -3549,6 +3707,7 @@ async fn main() -> Result<()> {
                 merge_candidate_option_labels(&mut market_option_labels, &best);
                 cfg.market_ids = vec![best.token_leg_a.clone(), best.token_leg_b.clone()];
                 cfg.market_slug = Some(best.slug.clone());
+                subscribed_market_ids = normalize_market_ids(&cfg.market_ids);
                 active_selection = ActiveMarketSelection::from_candidate(&best);
                 candidate_updates =
                     Some(spawn_candidate_scanner(run_id.clone(), cfg.clone(), mode));
@@ -3580,6 +3739,7 @@ async fn main() -> Result<()> {
         market_slug = ?cfg.market_slug,
         market_ids = ?cfg.market_ids,
         active_market_ids = ?active_selection.market_ids,
+        subscribed_market_ids = ?subscribed_market_ids,
         strategies = ?cfg.strategies,
         max_events = cfg.max_events,
         max_events_unlimited = cfg.max_events == -1,
@@ -3617,9 +3777,10 @@ async fn main() -> Result<()> {
         "process_started"
     );
 
-    let mut ingestion = build_runtime(&run_id, &cfg);
+    let mut ingestion = build_runtime_with_market_ids(&run_id, &cfg, &subscribed_market_ids);
     let normalizer = SimpleEventNormalizer;
     let strategy_build_options = build_strategy_build_options(&cfg).await?;
+    let mut active_market_end_ts_ms = strategy_build_options.closeout_end_ts_ms.clone();
     let mut strategy = StrategyEngine::from_builtin_ids(
         &cfg.strategies,
         cfg.min_edge_bps,
@@ -3680,8 +3841,12 @@ async fn main() -> Result<()> {
                             stats.candidate_pool_switches += 1;
                             merge_candidate_option_labels(
                                 &mut market_option_labels,
-                                &switched_candidate,
+                                &switched_candidate.candidate,
                             );
+                            active_market_end_ts_ms = switched_candidate.market_end_ts_ms;
+                            subscribed_market_ids = normalize_market_ids(&cfg.market_ids);
+                            closed_market_unsubscribe_attempted
+                                .retain(|market_id| subscribed_market_ids.contains(market_id));
                         }
                         LoopAction::Continue
                     }
@@ -3761,6 +3926,50 @@ async fn main() -> Result<()> {
                     ask_levels = raw.book_asks.len(),
                     "raw message received"
                 );
+                let now_ms = domain::now_ms();
+                let raw_market_id_key = raw_market_id.trim();
+                if let Some(end_ts_ms) = active_market_end_ts_ms.get(raw_market_id_key).copied() {
+                    if now_ms >= end_ts_ms {
+                        let pair_leg =
+                            active_pair_leg_for_market(&active_selection, raw_market_id_key);
+                        let market_slug =
+                            active_market_slug_for_market(&active_selection, raw_market_id_key);
+                        let option_label = market_option_labels
+                            .get(raw_market_id_key)
+                            .map(String::as_str);
+                        debug!(
+                            event_name = "closed_market_raw_dropped",
+                            run_id = %run_id,
+                            event_id = %raw_event_id,
+                            market_id = %raw_market_id,
+                            market_slug = market_slug.unwrap_or("unknown"),
+                            pair_leg = pair_leg.unwrap_or("unknown"),
+                            option_label = option_label.unwrap_or("unknown"),
+                            end_ts_ms,
+                            now_ms,
+                            "closed_market_raw_dropped"
+                        );
+                        let should_attempt_unsubscribe = closed_market_unsubscribe_attempted
+                            .insert(raw_market_id_key.to_string());
+                        if should_attempt_unsubscribe
+                            && matches!(cfg.source, MarketSource::Polymarket)
+                        {
+                            let prune_context = ClosedMarketPruneContext {
+                                run_id: &run_id,
+                                cfg: &cfg,
+                                active_selection: &mut active_selection,
+                                ingestion: &mut ingestion,
+                                subscribed_market_ids: &mut subscribed_market_ids,
+                                market_option_labels: &mut market_option_labels,
+                                active_market_end_ts_ms: &mut active_market_end_ts_ms,
+                            };
+                            let _unsubscribe_applied =
+                                prune_closed_market_subscription(prune_context, raw_market_id_key)
+                                    .await;
+                        }
+                        continue 'run;
+                    }
+                }
 
                 let market_events = match normalizer.normalize(raw, &normalize_ctx) {
                     Ok(events) => events,
@@ -3844,6 +4053,7 @@ async fn main() -> Result<()> {
                             &raw_opp,
                             &active_selection,
                             &market_option_labels,
+                            &active_market_end_ts_ms,
                         );
                         process_opportunity_event(
                             &process_env,
@@ -4005,6 +4215,38 @@ mod tests {
             Some("best_bid")
         );
         assert_eq!(missing_field_from_error_code("unknown_message_shape"), None);
+    }
+
+    #[test]
+    fn normalize_market_ids_trims_and_deduplicates() {
+        let market_ids = vec![
+            " id-a ".to_string(),
+            "id-b".to_string(),
+            "".to_string(),
+            "id-a".to_string(),
+        ];
+        assert_eq!(
+            normalize_market_ids(&market_ids),
+            vec!["id-a".to_string(), "id-b".to_string()]
+        );
+    }
+
+    #[test]
+    fn remaining_market_ids_after_close_filters_closed_market() {
+        let subscribed_market_ids = vec!["id-a".to_string(), "id-b".to_string()];
+        assert_eq!(
+            remaining_market_ids_after_close(&subscribed_market_ids, "id-b"),
+            vec!["id-a".to_string()]
+        );
+    }
+
+    #[test]
+    fn remaining_market_ids_after_close_keeps_list_for_unknown_market() {
+        let subscribed_market_ids = vec!["id-a".to_string(), "id-b".to_string()];
+        assert_eq!(
+            remaining_market_ids_after_close(&subscribed_market_ids, "id-c"),
+            vec!["id-a".to_string(), "id-b".to_string()]
+        );
     }
 
     #[test]
