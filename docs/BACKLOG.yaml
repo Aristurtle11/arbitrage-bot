@@ -68,7 +68,7 @@ process_stages:
     name: Arbitrage Implementation
     status: pending
     objective: 在真实公开行情上落地可执行套利机会检测并进入 paper 盈亏验证。
-    items: [AB-020, AB-021, AB-022, AB-023, AB-025, AB-026, AB-027]
+    items: [AB-020, AB-021, AB-022, AB-023, AB-025, AB-026, AB-027, AB-034]
     stage_exit_criteria:
       - Complement arbitrage strategy emits stable opportunities on paired markets
       - Paper execution replay includes opportunity-to-execution trace for arbitrage strategy
@@ -77,6 +77,17 @@ process_stages:
       - App auto mode can bootstrap/switch candidate pairs with bounded concurrent scan workers
       - Auto mode supports both complement arbitrage and closeout probability strategy paths
       - External settlement reconciliation can verify winner/loser outcomes and settled PnL from paper events
+      - Complement position monitor can emit sell exits on threshold/time triggers and recycle paper capital
+
+  - id: PS-5B
+    name: Model Hardening Priority Lane
+    status: in_progress
+    objective: 以套利执行稳定性与资金回笼确定性为目标，优先收敛 Must 风险，再推进 Should 优化。
+    items: [AB-035, AB-036, AB-037, AB-038, AB-039, AB-040, AB-041]
+    stage_exit_criteria:
+      - `docs/MODEL_HARDENING_PRIORITY_PLAN.md` 中 `M-001` 到 `M-004` 全部完成
+      - 强制退出语义、重启恢复、不平衡腿修复、组合路径集成回归全部通过
+      - `M-005` 到 `M-007` 已明确完成或延后决策且有文档化依据
 
   - id: PS-5A
     name: Post-Paper Strategy Hardening
@@ -721,3 +732,150 @@ items:
     dod:
       - cargo test --all
       - docs/TEST_STRATEGY.md updated
+
+  - id: AB-034
+    title: Add complement position exit monitor and capital recycle policy
+    priority: P0
+    status: done
+    type: reliability
+    dependencies: [AB-021, AB-023, AB-032]
+    scope:
+      - 在 app 编排层新增 complement 持仓监控协程，跟踪多腿买入成交后的在途头寸
+      - 当互补腿可执行退出条件满足（优先 `sum(best_bid) >= 1`）时发出多腿卖出机会，并支持超时去风险强制退出
+      - 将监控协程纳入现有后台任务监督/重启/停机协议，保持主链路稳定
+      - 增加可配置退出参数（退出阈值、最大持仓时长），并补齐回放/测试与观测事件
+    acceptance_criteria:
+      - complement 策略买入成交后，系统能登记并维护对应 pair 头寸
+      - 当 `sum(best_bid)` 回到阈值（默认 1.0）时，监控可发出 `OpportunityEvent(side=sell)` 并驱动执行链路
+      - 若长时间未回归阈值，监控会在最大持仓时长触发去风险退出，且不阻断主链路
+      - 卖出执行终态可回写头寸，支持资金回笼后的后续下单
+    dod:
+      - cargo test -p app
+      - docs/ARCHITECTURE.md and docs/OBSERVABILITY_SPEC.md updated
+
+  - id: AB-035
+    title: Fix complement forced-exit edge contract for de-risk sell paths
+    priority: P0
+    status: todo
+    type: reliability
+    dependencies: [AB-034]
+    scope:
+      - 移除 complement monitor 退出信号对 `edge_after_fee_bps` 的正值美化，保留真实 raw edge
+      - 为去风险退出引入显式语义（如 force-exit/exit-trigger），避免与“盈利机会”语义混淆
+      - 调整 execution/risk 契约：去风险卖出路径不因 `edge_after_fee_bps<=0` 被拒绝
+    acceptance_criteria:
+      - `max_hold/market_end` 触发下，即使 raw edge 为负也可发出并执行卖出退出
+      - 回放事件可区分“盈利退出”与“去风险退出”，并保留 trigger/raw_edge 字段
+      - 正常开仓路径仍保持“正边际才买入”的既有约束
+    dod:
+      - cargo test -p app
+      - cargo test -p engine-execution
+      - docs/INTERFACE_SPEC.md and docs/DOMAIN_MODEL.md reviewed/updated when payload changes
+
+  - id: AB-036
+    title: Persist complement/closeout positions and recover state after restart
+    priority: P0
+    status: todo
+    type: reliability
+    dependencies: [AB-035]
+    scope:
+      - 为 complement/closeout monitor 增加持仓快照持久化与启动恢复能力
+      - 启动阶段从持久化状态或事件回放恢复在途头寸，避免重启后失联
+      - 对恢复流程增加可观测事件与幂等保护（防止重复登记/重复卖出）
+    acceptance_criteria:
+      - 模拟重启后，未平仓头寸可恢复并继续退出监控
+      - 恢复流程不会产生重复仓位或重复退出订单
+      - 关键恢复状态在日志/回放中可追踪（loaded/restored/skipped）
+    dod:
+      - cargo test -p app
+      - docs/ARCHITECTURE.md and docs/CONFIG_SPEC.md updated if new persistence config is introduced
+
+  - id: AB-037
+    title: Add unbalanced-leg repair workflow for complement bundle fills
+    priority: P0
+    status: todo
+    type: reliability
+    dependencies: [AB-035]
+    scope:
+      - 将不平衡成交从“仅告警”升级为可执行修复流程（补腿、减仓或受控冻结）
+      - 为修复流程定义明确状态机与错误码，纳入风险守卫与执行回放
+      - 明确修复失败时的 fail-safe 行为，避免长期裸露单腿风险
+    acceptance_criteria:
+      - 不平衡 buy/sell 成交能进入修复流程并产出确定性终态
+      - 修复流程关键事件具有机器可读状态与原因码
+      - 修复失败时系统进入受控风险状态而非静默继续
+    dod:
+      - cargo test -p app
+      - docs/ERROR_POLICY.md and docs/OBSERVABILITY_SPEC.md updated if error/events change
+
+  - id: AB-038
+    title: Add integration regression suite for exit-recovery-capital recycle path
+    priority: P0
+    status: todo
+    type: reliability
+    dependencies: [AB-036, AB-037]
+    scope:
+      - 新增覆盖“阈值退出/超时去风险退出/重启恢复/资金回笼复用”的集成测试
+      - 增加固定夹具，确保组合路径可重复回放与断言
+      - 将上述路径纳入 app 级默认回归门禁
+    acceptance_criteria:
+      - 补齐互补退出触发（target/max_hold/market_end）与资金回笼断言
+      - 模拟重启后能继续触发退出且不重复下单
+      - 回归测试可稳定复现并阻断相关回归
+    dod:
+      - cargo test -p app
+      - docs/TEST_STRATEGY.md updated
+
+  - id: AB-039
+    title: Continue orchestrator decoupling for monitor/recovery workflows
+    priority: P1
+    status: todo
+    type: architecture
+    dependencies: [AB-038]
+    scope:
+      - 继续拆分 `crates/app/src/orchestrator.rs` 中 monitor 同步、恢复与状态编排代码
+      - 明确模块边界，降低“入口文件承载实现细节”耦合
+      - 保持交易主链路（ingestion->strategy->execution->risk->persistence）窄而稳
+    acceptance_criteria:
+      - orchestrator 主文件职责聚焦在组装/调度，复杂实现迁移到子模块
+      - 模块职责可从目录结构和 `INDEX.md` 直接识别
+      - 回归测试通过且行为无功能退化
+    dod:
+      - cargo test -p app
+      - crates/app/src/INDEX.md updated
+
+  - id: AB-040
+    title: Harden paper trading profit-efficiency and capital utilization reporting
+    priority: P1
+    status: todo
+    type: reliability
+    dependencies: [AB-038]
+    scope:
+      - 扩展外置报告口径，增加资金利用率、资金周转与持仓时长等效率指标
+      - 增加按策略/退出触发维度的收益拆分，支持 run-to-run 对比
+      - 保持 low-noise 运行边界：计算优先外置脚本，不侵入主链路热路径
+    acceptance_criteria:
+      - 报告新增效率指标且输出支持文本+JSON 稳定消费
+      - 可按 run_id/strategy_id 对比收益效率差异
+      - runbook 更新并包含最小 smoke 校验
+    dod:
+      - scripts/report-trade-activity.sh --help
+      - docs/RUNBOOK_TRADE_ACTIVITY.md and scripts/INDEX.md updated
+
+  - id: AB-041
+    title: Prepare AB-024 activation gate and evidence package
+    priority: P1
+    status: todo
+    type: reliability
+    dependencies: [AB-038]
+    scope:
+      - 明确 `AB-024` 启动门槛（14-day paper review 输入、通过条件、失败处理）
+      - 预置启动所需产物模板（pair identity、timing、fill bias、bundle exposure、coverage）
+      - 门槛满足后将 `AB-024` 从 todo 切换到 in_progress 并拆分执行顺序
+    acceptance_criteria:
+      - `AB-024` 启动条件、输入清单与评审结论格式可直接执行
+      - 启动门槛与 `MODEL_HARDENING_PRIORITY_PLAN` 保持一致
+      - 启动后可无歧义衔接到 post-paper 策略硬化任务
+    dod:
+      - docs/BACKLOG.yaml updated with activation checklist
+      - docs/MODEL_HARDENING_PRIORITY_PLAN.md reviewed/updated

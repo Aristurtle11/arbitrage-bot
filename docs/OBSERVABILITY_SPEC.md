@@ -72,15 +72,25 @@ MVP 以结构化日志为核心，指标为最小集合。
 - `closed_market_raw_dropped`
 - `closed_market_unsubscribe_applied`
 
+当启用 `complement_arb_*` 时，SHOULD 额外输出以下持仓监控事件：
+- `complement_monitor_exit_signal_emitted`
+- `complement_monitor_book_fetch_failed`
+- `complement_exit_skipped_no_position`
+- `complement_monitor_unbalanced_buy_fill`
+- `complement_monitor_unbalanced_sell_fill`
+- `complement_monitor_stopped`
+
 当启用后台任务监督（scanner/closeout monitor）时，MUST 额外输出以下生命周期事件：
 - `candidate_pool_scanner_started`
 - `closeout_monitor_started`
+- `complement_monitor_started`
 - `background_task_restart_scheduled`
 - `background_task_restart_applied`
 - `background_task_exited`
 - `background_task_join_failed`
 - `candidate_pool_scanner_shutdown_completed`
 - `closeout_monitor_shutdown_completed`
+- `complement_monitor_shutdown_completed`
 
 当启用 debug 级别诊断时，SHOULD 输出 dedup 缓存淘汰事件：
 - `ingestion_dedup_cache_evicted`

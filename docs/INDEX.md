@@ -12,7 +12,8 @@
 - 当前已补充按 `market slug` 自动订阅能力：运行时可解析全部 outcome token ids（`AB-012`）。
 - 当前 process stage 已重排为质量优先：先过数据正确性闸门（`AB-013`），再推进策略与 paper 执行（`AB-003/AB-004`），云端观测基线（`AB-014`）后置到 near-live 阶段。
 - 当前架构整改优先通道（`PS-4A`）已完成：`R-001..R-006`（`AB-028..AB-033`）全部收敛，主链路边界与契约风险已按计划收口。
-- 当前套利实施阶段（`PS-5`）可恢复推进，后续增量按 backlog 继续执行。
+- 当前最高优先级已切换到模型硬化通道（`PS-5B`）：见 `MODEL_HARDENING_PRIORITY_PLAN.md`（`M-001..M-007` / `AB-035..AB-041`）。
+- 当前套利实施基线（`PS-5`）已具备继续验证条件，但后续增量 MUST 先通过 `PS-5B` Must 项收敛。
 - 当前已落地数据正确性闸门基线（`AB-013`）：normalizer 语义校验 + `data_integrity_error` 分类日志 + replay 确定性测试 + 抽样对照流程。
 - 当前已收紧时间语义约束：`ts_event_ms` 必须来自上游 timestamp，缺失/非法将按 `invalid_ts_event_ms` 拒绝并丢弃消息。
 - 当前已落地严格字段门禁与阈值告警（`AB-019`）：按消息形态执行必填字段拒绝（含 `unknown_message_shape`），并在完整性错误率/连续错误超阈值时触发升级告警。
@@ -29,6 +30,7 @@
 - 当前已落地多腿执行基线（`AB-021`）：paper execution 支持解析 `signal.bundle_legs` 并输出 leg + bundle 确定性执行时间线，风控同步支持 leg/bundle 双层校验。
 - 当前已落地互补候选扫描工具（`AB-022`）：`scan-complement-candidates.sh` 可基于公开 Gamma + CLOB /book 批量输出 `edge_bps/implied_cost` 候选 market 列表，减少手工盲选。
 - 当前已落地 App 内候选池自动管理（`AB-023`）：`--market-select-mode auto` 可在运行时并发扫描候选、自动选择/切换 active pair，并保持交易主链路持续运行。
+- 当前已补齐互补套利退出闭环（`AB-034`）：app 内新增独立 `Complement Position Monitor`，在 complement buy fill 后登记 pair 头寸，并在 `sum(best_bid)>=1.0` 或持仓超时（默认 1h）时发出 bundle sell；卖单终态会回写仓位并触发资金回笼。
 - 当前已落地最小风控基线（`AB-016`）：`RiskGuard` 在执行前执行单笔上限/总敞口/冷却窗口/重入锁/拒单熔断检查，并维护 paper 资金池（默认 50）实现“余额不足停单、卖出回款后继续下单”；拒绝时输出 `RISK_*` 机器码并持久化回放。
 - 当前已落地 book-driven paper execution（`AB-017`）：执行结果由 `OpportunityEvent.inputs` 的盘口输入驱动，支持 partial fill + timeout/cancel，并保持确定性执行事件时间线。
 - 当前已补充 execution 事件追踪字段：`ExecutionEvent` 现可直接携带 `opportunity_id/strategy_id/market_id/market_slug`，低延迟模式下无需回看机会事件即可定位成交所属市场。
@@ -40,15 +42,18 @@
 - 当前已精简脚本集：移除阶段性低复用校验脚本，保留治理守卫、MVP smoke、交易行为报告与候选扫描核心脚本。
 - 当前 PS-4 执行进度：`AB-015/AB-016/AB-017/AB-018` 已完成。
 - 当前 PS-4A 执行进度：`AB-028/AB-029/AB-030/AB-031/AB-032/AB-033` 全部完成（degraded_mode 契约修复 + Opportunity payload typed contract + app 入口拆分 + `/book` 能力收敛 + 后台任务监督 + dedup 有界化与存储测试基线补齐）。
-- 当前 PS-5 执行进度：`AB-020/AB-021/AB-022/AB-023/AB-025/AB-026/AB-027` 已完成，后续增量工作可在当前基线上继续推进。
+- 当前 PS-5 执行进度：`AB-020/AB-021/AB-022/AB-023/AB-025/AB-026/AB-027/AB-034` 已完成，后续增量工作可在当前基线上继续推进。
+- 当前 PS-5B 执行进度：`AB-035..AB-041` 已建档并设为最高优先级，按 `Must -> Should` 顺序推进。
 - 当前已登记 post-paper 策略硬化待办（`AB-024`）：互补腿身份校验、跨腿时序约束、paper 成交模型偏差校准、bundle 非原子风险评估与覆盖率改进，计划在 14 天 paper 结果评审后启动。
+- 当前已新增 `AB-041` 作为 `AB-024` 启动准备项：先固化启动门槛与输入产物，再触发 post-paper 硬化执行。
 
 | 成员 | 地位 | 功能 |
 | --- | --- | --- |
 | [PROJECT_CHARTER.md](PROJECT_CHARTER.md) | 项目章程 | 定义问题、目标、范围、里程碑、DoD |
 | [AI_PLAYBOOK.md](AI_PLAYBOOK.md) | AI 执行规范 | 规定 AI 读取优先级、实现流程与文档契约 |
 | [BACKLOG.yaml](BACKLOG.yaml) | 任务真理源 | 维护任务拆解、依赖、验收标准与状态 |
-| [ARCH_REMEDIATION_PLAN.md](ARCH_REMEDIATION_PLAN.md) | 架构整改优先清单 | 记录当前最高优先级问题、执行顺序与完成契约 |
+| [MODEL_HARDENING_PRIORITY_PLAN.md](MODEL_HARDENING_PRIORITY_PLAN.md) | 当前最高优先级执行清单 | 记录 Must/Should 硬化问题、执行顺序与完成契约 |
+| [ARCH_REMEDIATION_PLAN.md](ARCH_REMEDIATION_PLAN.md) | 架构整改历史清单 | 记录 `PS-4A`（`R-001..R-006`）完成情况与收口契约 |
 | [FRACTAL_AUTONOMY_INTEGRATION.md](FRACTAL_AUTONOMY_INTEGRATION.md) | 分形集成指南 | 说明本仓库 L1-L4 映射、脚本用法、迁移策略 |
 | [ARCHITECTURE.md](ARCHITECTURE.md) | 架构蓝图 | 定义模块边界、数据流、失败路径与扩展钩子 |
 | [DOMAIN_MODEL.md](DOMAIN_MODEL.md) | 领域模型规范 | 统一核心实体、字段语义、时间与精度约束 |

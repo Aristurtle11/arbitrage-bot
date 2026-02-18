@@ -4,7 +4,7 @@
 - version: 0.2
 - status: draft
 - owner: dzc
-- updated_at: 2026-02-16
+- updated_at: 2026-02-18
 - source_of_truth: `docs/PROJECT_CHARTER.md`
 
 ## 1. Goal
@@ -51,6 +51,8 @@ min_edge_bps = -20
 candidate_pool_size = 20
 switch_min_improvement_bps = 2
 request_timeout_ms = 3000
+complement_exit_target_sum = "1.0" # complement 持仓退出阈值：sum(best_bid) >= threshold 时触发卖出
+complement_exit_max_hold_ms = 3600000 # complement 持仓最长持有时长，超时触发去风险退出
 
 [strategy]
 enabled = ["book_edge_v1"]         # book_edge_v1 | complement_arb_v1 | complement_arb_mid_v1 | complement_arb_5m_v1 | closeout_prob_v1 | placeholder_v1(alias)
@@ -121,6 +123,8 @@ data_integrity_alert_consecutive = 3
 - `--scan-candidate-pool-size` -> `scan.candidate_pool_size`
 - `--scan-switch-min-improvement-bps` -> `scan.switch_min_improvement_bps`
 - `--scan-request-timeout-ms` -> `scan.request_timeout_ms`
+- `--complement-exit-target-sum` -> `scan.complement_exit_target_sum`
+- `--complement-exit-max-hold-ms` -> `scan.complement_exit_max_hold_ms`
 
 ## 5. Validation Rules
 - V1: `runtime.mode` 在 MVP MUST 等于 `paper`。
@@ -152,6 +156,8 @@ data_integrity_alert_consecutive = 3
 - V29: 当 `market.select_mode=auto` 且策略为 `complement_arb_mid_v1` 或 `complement_arb_5m_v1` 时，候选扫描 MUST 仅覆盖 `endDate` 位于未来 1 小时窗口的可下单市场，并分别执行 recurrence 过滤（`mid: 15m|hourly`，`5m: 5m`）。
 - V27: `risk.initial_capital > 0`。
 - V28: `risk.market_reentry_lock_ms >= 0`。
+- V30: `scan.complement_exit_target_sum` MUST 在 `(0, 2]`。
+- V31: `scan.complement_exit_max_hold_ms > 0`。
 
 ## 6. Secret Policy
 - MVP SHOULD 不引入真实交易密钥。
