@@ -4,7 +4,7 @@
 - version: 0.2
 - status: draft
 - owner: dzc
-- updated_at: 2026-02-17
+- updated_at: 2026-02-18
 - source_of_truth: `docs/INTERFACE_SPEC.md`
 
 ## 1. Goal
@@ -36,11 +36,16 @@
 | Scenario | Strategy |
 | --- | --- |
 | WS reconnect | exponential backoff: 500ms -> 30s, unlimited attempts |
-| REST request | fixed attempts: 3, interval 1s |
+| Polymarket `/book` request | fixed attempts: 3, `429` 优先消费 `Retry-After`；其余可重试错误使用 exponential backoff + jitter（base 150ms） |
+| Polymarket REST snapshot/recovery `/book` | fixed attempts: 3, request timeout 默认 3s，`429` 优先消费 `Retry-After` 并向共享预算器注入 cooldown；其余可重试错误使用 exponential backoff + jitter（base 200ms） |
+| Recovery reconnect stage | 每次 connect 受超时上限约束（默认 6s），整体 reconnect/recovery 阶段受最大耗时上限约束（默认 30s）；超限返回 `RECOVERY_TIMEOUT` 受控失败 |
+| Gamma markets request | fixed attempts: 3, `429` 优先消费 `Retry-After`；网络/读失败使用 exponential backoff + jitter（base 250ms） |
 | EventStore append | fixed attempts: 2, interval 200ms |
 | Replay load | fixed attempts: 2, interval 500ms |
 
 ## 4.1 Deterministic Error Code Actions
+重试路径日志 MUST 至少携带 `error_code`，以区分 `RATE_LIMIT_ERROR` 与 `CONNECTIVITY_ERROR/READ_ERROR`。
+
 | Error Type | Error Code | Severity | Retry | Action |
 | --- | --- | --- | --- | --- |
 | `StrategyError` | `STRATEGY_INVALID_INPUT` | S1 | 0 | 丢弃事件，继续主流程 |
@@ -48,6 +53,8 @@
 | `DataIntegrityError` | `missing_*` | S1 | 0 | 丢弃消息并记录缺失字段告警 |
 | `DataIntegrityError` | `unknown_message_shape` | S2 | 0 | 丢弃消息并触发完整性升级告警 |
 | `DataIntegrityError` | `invalid_ts_event_ms` | S2 | 0 | 丢弃消息并触发完整性升级告警 |
+| `RateLimitError` | `RATE_LIMIT_ERROR` | S1 | 3 | 按 `Retry-After` 或指数退避 + 抖动重试，并触发请求预算 cooldown 降载 |
+| `ConnectivityError` | `RECOVERY_TIMEOUT` | S2 | LIMITED | 对 reconnect/snapshot 阶段执行有界重试；超过恢复阶段 SLA 后受控失败并输出阶段化恢复事件 |
 | `RiskLimitError` | `RISK_INVALID_ORDER_SIZE` | S1 | 0 | 拒绝订单并记录 |
 | `RiskLimitError` | `RISK_MAX_ORDER_SIZE` | S1 | 0 | 拒绝订单并记录 |
 | `RiskLimitError` | `RISK_MAX_TOTAL_EXPOSURE` | S1 | 0 | 拒绝订单并记录 |

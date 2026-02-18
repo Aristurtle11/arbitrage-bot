@@ -9,9 +9,10 @@ use crate::risk_guard::{
 };
 use crate::runtime_health::{DataIntegrityAlertPolicy, RunStats, RuntimeHealth};
 use adapters_market::{
-    fetch_polymarket_top_of_book, MockMarketStream, MockSnapshotClient,
-    PolymarketRestSnapshotClient, PolymarketWsMarketStream, ResilientIngestion,
-    SimpleEventNormalizer, TopOfBook,
+    fetch_polymarket_top_of_book_with_telemetry, MockMarketStream, MockSnapshotClient,
+    PolymarketRestSnapshotClient, PolymarketWsMarketStream, RequestBudgetConfig,
+    RequestBudgetGovernor, ResilientIngestion, SimpleEventNormalizer, TopOfBook,
+    TopOfBookFetchTelemetry,
 };
 use adapters_storage::JsonlEventStore;
 use anyhow::{anyhow, Result};
@@ -21,12 +22,13 @@ use domain::{
 };
 use engine_execution::PaperExecutionEngine;
 use engine_strategy::{MarketStateStore, StrategyBuildOptions, StrategyEngine};
-use reqwest::Client;
+use reqwest::{header::RETRY_AFTER, Client, StatusCode};
 use rust_decimal::prelude::ToPrimitive;
 use rust_decimal::Decimal;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::collections::{HashMap, HashSet};
+use std::hash::{Hash, Hasher};
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 use tokio::sync::mpsc;
@@ -60,34 +62,49 @@ const DEFAULT_DATA_INTEGRITY_ALERT_MIN_SAMPLES: usize = 20;
 const DEFAULT_DATA_INTEGRITY_ALERT_CONSECUTIVE: usize = 3;
 const DEFAULT_DEGRADED_RECOVER_HEALTHY_HEARTBEATS: usize = 3;
 const DEFAULT_SCAN_MARKET_LIMIT: usize = 500;
-const DEFAULT_SCAN_TOP_VOLUME: usize = 120;
-const DEFAULT_SCAN_MAX_WORKERS: usize = 16;
-const DEFAULT_SCAN_INTERVAL_MS: u64 = 15_000;
+const DEFAULT_SCAN_TOP_VOLUME: usize = 80;
+const DEFAULT_SCAN_MAX_WORKERS: usize = 8;
+const DEFAULT_SCAN_INTERVAL_MS: u64 = 20_000;
+const DEFAULT_SCAN_ADAPTIVE_MAX_INTERVAL_MS: u64 = 60_000;
 const DEFAULT_SCAN_MIN_EDGE_BPS: i64 = -20;
 const DEFAULT_SCAN_CANDIDATE_POOL_SIZE: usize = 20;
 const DEFAULT_SCAN_SWITCH_MIN_IMPROVEMENT_BPS: i64 = 2;
 const DEFAULT_SCAN_REQUEST_TIMEOUT_MS: u64 = 3_000;
+const DEFAULT_BOOK_REQUEST_BUDGET_RPS: usize = 40;
+const DEFAULT_BOOK_REQUEST_BUDGET_BURST: usize = 40;
 const SHORT_CYCLE_WINDOW_MS: i64 = 60 * 60 * 1_000;
 const CLOSEOUT_WINDOW_MS: i64 = 2 * 60 * 60 * 1_000;
-const CLOSEOUT_SCAN_MAX_PAGES: usize = 20;
-const CLOSEOUT_SCAN_WORKER_CAP: usize = 8;
+const CLOSEOUT_SCAN_MAX_PAGES: usize = 8;
+const CLOSEOUT_SCAN_WORKER_CAP: usize = 4;
+const SHORT_CYCLE_SCAN_WORKER_CAP: usize = 4;
+const SCAN_ADAPTIVE_MAX_PRESSURE_LEVEL: u8 = 3;
 const GAMMA_FETCH_MAX_ATTEMPTS: usize = 3;
 const GAMMA_FETCH_RETRY_BASE_DELAY_MS: u64 = 250;
-const CLOSEOUT_MONITOR_POLL_INTERVAL_MS: u64 = 1_000;
+const GAMMA_FETCH_RETRY_MAX_DELAY_MS: u64 = 4_000;
+const GAMMA_FETCH_RETRY_JITTER_MS: u64 = 250;
+const CLOSEOUT_MONITOR_MIN_REFRESH_INTERVAL_MS: u64 = 1_000;
+const CLOSEOUT_MONITOR_SCHEDULER_TICK_MS: u64 = 200;
+const CLOSEOUT_MONITOR_MAX_WORKERS: usize = 8;
 const CLOSEOUT_MONITOR_COMMAND_BUFFER: usize = 128;
 const CLOSEOUT_MONITOR_OPPORTUNITY_BUFFER: usize = 64;
-const COMPLEMENT_MONITOR_POLL_INTERVAL_MS: u64 = 1_000;
+const COMPLEMENT_MONITOR_MIN_REFRESH_INTERVAL_MS: u64 = 1_000;
+const COMPLEMENT_MONITOR_SCHEDULER_TICK_MS: u64 = 200;
+const COMPLEMENT_MONITOR_MAX_WORKERS: usize = 8;
 const COMPLEMENT_MONITOR_COMMAND_BUFFER: usize = 128;
 const COMPLEMENT_MONITOR_OPPORTUNITY_BUFFER: usize = 64;
 const DEFAULT_COMPLEMENT_EXIT_TARGET_SUM: &str = "1.0";
 const DEFAULT_COMPLEMENT_EXIT_MAX_HOLD_MS: u64 = 60 * 60 * 1_000;
 const DEFAULT_BACKGROUND_TASK_RESTART_BASE_DELAY_MS: u64 = 500;
 const DEFAULT_BACKGROUND_TASK_RESTART_MAX_DELAY_MS: u64 = 10_000;
+const INGESTION_CONNECT_TIMEOUT_MS: u64 = 12_000;
 const CLOSEOUT_POSITIONS_SNAPSHOT_SUFFIX: &str = "closeout_positions.json";
 const COMPLEMENT_POSITIONS_SNAPSHOT_SUFFIX: &str = "complement_positions.json";
 const COMPLEMENT_REPAIR_CODE_UNBALANCED_BUY_FILL: &str = "COMPLEMENT_REPAIR_UNBALANCED_BUY_FILL";
 const COMPLEMENT_REPAIR_CODE_UNBALANCED_SELL_FILL: &str = "COMPLEMENT_REPAIR_UNBALANCED_SELL_FILL";
 const COMPLEMENT_REPAIR_CODE_FROZEN_PAIR: &str = "COMPLEMENT_REPAIR_FROZEN_PAIR";
+const ERROR_CODE_CONNECTIVITY: &str = "CONNECTIVITY_ERROR";
+const ERROR_CODE_RATE_LIMIT: &str = "RATE_LIMIT_ERROR";
+const ERROR_CODE_READ: &str = "READ_ERROR";
 
 #[derive(Debug, Clone)]
 enum MarketSource {
@@ -186,10 +203,13 @@ struct AppConfig {
     scan_top_volume: usize,
     scan_max_workers: usize,
     scan_interval_ms: u64,
+    scan_adaptive_max_interval_ms: u64,
     scan_min_edge_bps: i64,
     scan_candidate_pool_size: usize,
     scan_switch_min_improvement_bps: i64,
     scan_request_timeout_ms: u64,
+    book_request_budget_rps: usize,
+    book_request_budget_burst: usize,
     complement_exit_target_sum: Decimal,
     complement_exit_max_hold_ms: u64,
     background_task_restart_base_delay_ms: u64,
@@ -229,10 +249,13 @@ impl Default for AppConfig {
             scan_top_volume: DEFAULT_SCAN_TOP_VOLUME,
             scan_max_workers: DEFAULT_SCAN_MAX_WORKERS,
             scan_interval_ms: DEFAULT_SCAN_INTERVAL_MS,
+            scan_adaptive_max_interval_ms: DEFAULT_SCAN_ADAPTIVE_MAX_INTERVAL_MS,
             scan_min_edge_bps: DEFAULT_SCAN_MIN_EDGE_BPS,
             scan_candidate_pool_size: DEFAULT_SCAN_CANDIDATE_POOL_SIZE,
             scan_switch_min_improvement_bps: DEFAULT_SCAN_SWITCH_MIN_IMPROVEMENT_BPS,
             scan_request_timeout_ms: DEFAULT_SCAN_REQUEST_TIMEOUT_MS,
+            book_request_budget_rps: DEFAULT_BOOK_REQUEST_BUDGET_RPS,
+            book_request_budget_burst: DEFAULT_BOOK_REQUEST_BUDGET_BURST,
             complement_exit_target_sum: DEFAULT_COMPLEMENT_EXIT_TARGET_SUM
                 .parse::<Decimal>()
                 .expect("default complement exit target sum must be valid decimal"),
@@ -322,6 +345,11 @@ struct AppliedCandidateUpdate {
     market_end_ts_ms: HashMap<String, i64>,
 }
 
+struct CandidateApplyEnv<'a> {
+    run_id: &'a str,
+    book_request_budget: &'a RequestBudgetGovernor,
+}
+
 #[derive(Debug, Clone)]
 struct ActiveMarketSelection {
     market_ids: Vec<String>,
@@ -349,6 +377,309 @@ impl AutoScanMode {
     fn is_short_cycle_complement(self) -> bool {
         matches!(self, Self::ComplementArbMid | Self::ComplementArb5m)
     }
+}
+
+#[derive(Debug, Clone, Default)]
+struct ScanCycleStats {
+    scanned_markets: usize,
+    unique_token_fetches: usize,
+    reused_token_lookups: usize,
+    candidate_count: usize,
+    token_fetch_failures: usize,
+    rate_limit_failures: usize,
+    timeout_failures: usize,
+    join_failures: usize,
+    request_attempts_total: usize,
+    retry_attempts_total: usize,
+    rate_limit_attempts_total: usize,
+    budget_denied_total: usize,
+    budget_wait_ms_total: u64,
+    scan_cycle_latency_ms: u64,
+    retry_amplification: f64,
+    rate_limit_ratio: f64,
+    budget_denied_ratio: f64,
+}
+
+#[derive(Debug, Clone)]
+struct ScanCandidatesResult {
+    snapshot: ComplementScanSnapshot,
+    stats: ScanCycleStats,
+}
+
+#[derive(Debug, Clone, Copy)]
+struct ScanCadenceProfile {
+    pressure_level: u8,
+    effective_workers: usize,
+    effective_interval_ms: u64,
+}
+
+#[derive(Debug, Clone)]
+struct AdaptiveScanState {
+    mode: AutoScanMode,
+    base_workers: usize,
+    base_interval_ms: u64,
+    max_interval_ms: u64,
+    pressure_level: u8,
+}
+
+impl AdaptiveScanState {
+    fn new(cfg: &AppConfig, mode: AutoScanMode) -> Self {
+        Self {
+            mode,
+            base_workers: scan_base_worker_limit(cfg, mode),
+            base_interval_ms: cfg.scan_interval_ms,
+            max_interval_ms: cfg.scan_adaptive_max_interval_ms.max(cfg.scan_interval_ms),
+            pressure_level: 0,
+        }
+    }
+
+    fn profile(&self) -> ScanCadenceProfile {
+        ScanCadenceProfile {
+            pressure_level: self.pressure_level,
+            effective_workers: scan_effective_worker_limit(self.base_workers, self.pressure_level),
+            effective_interval_ms: scan_effective_interval_ms(
+                self.base_interval_ms,
+                self.max_interval_ms,
+                self.pressure_level,
+            ),
+        }
+    }
+
+    fn register_success(&mut self, run_id: &str, stats: &ScanCycleStats) {
+        if stats.rate_limit_failures > 0 {
+            self.adjust_pressure_level(run_id, "book_rate_limit", 1, stats, Option::<&str>::None);
+            return;
+        }
+        if stats.timeout_failures > 0 {
+            self.adjust_pressure_level(run_id, "book_timeout", 1, stats, Option::<&str>::None);
+            return;
+        }
+        if stats.token_fetch_failures > 0 || stats.join_failures > 0 {
+            self.adjust_pressure_level(
+                run_id,
+                "book_fetch_failure",
+                1,
+                stats,
+                Option::<&str>::None,
+            );
+            return;
+        }
+        if self.pressure_level > 0 {
+            self.adjust_pressure_level(run_id, "recovery", -1, stats, Option::<&str>::None);
+        }
+    }
+
+    fn register_failure(&mut self, run_id: &str, err: &str) {
+        let stats = ScanCycleStats::default();
+        if scan_error_is_rate_limit(err) {
+            self.adjust_pressure_level(run_id, "scan_rate_limit", 1, &stats, Some(err));
+            return;
+        }
+        if scan_error_is_timeout(err) {
+            self.adjust_pressure_level(run_id, "scan_timeout", 1, &stats, Some(err));
+            return;
+        }
+        self.adjust_pressure_level(run_id, "scan_failure", 1, &stats, Some(err));
+    }
+
+    fn adjust_pressure_level(
+        &mut self,
+        run_id: &str,
+        reason: &str,
+        delta: i8,
+        stats: &ScanCycleStats,
+        error: Option<&str>,
+    ) {
+        let prev = self.pressure_level;
+        let next = (self.pressure_level as i16 + delta as i16)
+            .clamp(0, SCAN_ADAPTIVE_MAX_PRESSURE_LEVEL as i16) as u8;
+        self.pressure_level = next;
+
+        if prev == next {
+            return;
+        }
+
+        let profile = self.profile();
+        let change = if next > prev { "up" } else { "down" };
+        let event_name = "candidate_scan_pressure_changed";
+        if next > prev {
+            warn!(
+                event_name,
+                run_id = %run_id,
+                auto_scan_mode = ?self.mode,
+                reason,
+                change,
+                previous_pressure_level = prev,
+                pressure_level = profile.pressure_level,
+                effective_scan_max_workers = profile.effective_workers,
+                effective_scan_interval_ms = profile.effective_interval_ms,
+                base_scan_max_workers = self.base_workers,
+                base_scan_interval_ms = self.base_interval_ms,
+                max_scan_interval_ms = self.max_interval_ms,
+                scanned_markets = stats.scanned_markets,
+                candidate_count = stats.candidate_count,
+                unique_token_fetches = stats.unique_token_fetches,
+                reused_token_lookups = stats.reused_token_lookups,
+                token_fetch_failures = stats.token_fetch_failures,
+                rate_limit_failures = stats.rate_limit_failures,
+                timeout_failures = stats.timeout_failures,
+                join_failures = stats.join_failures,
+                request_attempts_total = stats.request_attempts_total,
+                retry_attempts_total = stats.retry_attempts_total,
+                retry_amplification = stats.retry_amplification,
+                rate_limit_attempts_total = stats.rate_limit_attempts_total,
+                rate_limit_ratio = stats.rate_limit_ratio,
+                budget_denied_total = stats.budget_denied_total,
+                budget_denied_ratio = stats.budget_denied_ratio,
+                budget_wait_ms_total = stats.budget_wait_ms_total,
+                scan_cycle_latency_ms = stats.scan_cycle_latency_ms,
+                error = ?error,
+                "candidate_scan_pressure_changed"
+            );
+        } else {
+            info!(
+                event_name,
+                run_id = %run_id,
+                auto_scan_mode = ?self.mode,
+                reason,
+                change,
+                previous_pressure_level = prev,
+                pressure_level = profile.pressure_level,
+                effective_scan_max_workers = profile.effective_workers,
+                effective_scan_interval_ms = profile.effective_interval_ms,
+                base_scan_max_workers = self.base_workers,
+                base_scan_interval_ms = self.base_interval_ms,
+                max_scan_interval_ms = self.max_interval_ms,
+                scanned_markets = stats.scanned_markets,
+                candidate_count = stats.candidate_count,
+                unique_token_fetches = stats.unique_token_fetches,
+                reused_token_lookups = stats.reused_token_lookups,
+                token_fetch_failures = stats.token_fetch_failures,
+                rate_limit_failures = stats.rate_limit_failures,
+                timeout_failures = stats.timeout_failures,
+                join_failures = stats.join_failures,
+                request_attempts_total = stats.request_attempts_total,
+                retry_attempts_total = stats.retry_attempts_total,
+                retry_amplification = stats.retry_amplification,
+                rate_limit_attempts_total = stats.rate_limit_attempts_total,
+                rate_limit_ratio = stats.rate_limit_ratio,
+                budget_denied_total = stats.budget_denied_total,
+                budget_denied_ratio = stats.budget_denied_ratio,
+                budget_wait_ms_total = stats.budget_wait_ms_total,
+                scan_cycle_latency_ms = stats.scan_cycle_latency_ms,
+                "candidate_scan_pressure_changed"
+            );
+        }
+    }
+}
+
+fn scan_base_worker_limit(cfg: &AppConfig, mode: AutoScanMode) -> usize {
+    match mode {
+        AutoScanMode::CloseoutProb => cfg.scan_max_workers.clamp(1, CLOSEOUT_SCAN_WORKER_CAP),
+        AutoScanMode::ComplementArbMid | AutoScanMode::ComplementArb5m => {
+            cfg.scan_max_workers.clamp(1, SHORT_CYCLE_SCAN_WORKER_CAP)
+        }
+        AutoScanMode::ComplementArb => cfg.scan_max_workers.max(1),
+    }
+}
+
+fn scan_effective_worker_limit(base_workers: usize, pressure_level: u8) -> usize {
+    let shift = (pressure_level.min(SCAN_ADAPTIVE_MAX_PRESSURE_LEVEL)) as u32;
+    let divisor = 1usize.checked_shl(shift).unwrap_or(usize::MAX).max(1);
+    (base_workers / divisor).max(1)
+}
+
+fn scan_effective_interval_ms(
+    base_interval_ms: u64,
+    max_interval_ms: u64,
+    pressure_level: u8,
+) -> u64 {
+    let shift = (pressure_level.min(SCAN_ADAPTIVE_MAX_PRESSURE_LEVEL)) as u32;
+    let multiplier = 1u64.checked_shl(shift).unwrap_or(u64::MAX);
+    base_interval_ms
+        .max(1)
+        .saturating_mul(multiplier)
+        .min(max_interval_ms.max(base_interval_ms))
+}
+
+fn scan_error_is_rate_limit(raw: &str) -> bool {
+    raw.contains(ERROR_CODE_RATE_LIMIT) || raw.contains("status 429")
+}
+
+fn scan_error_is_timeout(raw: &str) -> bool {
+    let normalized = raw.to_ascii_lowercase();
+    normalized.contains("timed out")
+        || normalized.contains("timeout")
+        || normalized.contains("deadline has elapsed")
+}
+
+#[derive(Debug, Clone, Copy, Default)]
+struct RequestHealthMetrics {
+    request_attempts_total: usize,
+    retry_attempts_total: usize,
+    rate_limit_attempts_total: usize,
+    budget_denied_total: usize,
+    budget_wait_ms_total: u64,
+    retry_amplification: f64,
+    rate_limit_ratio: f64,
+    budget_denied_ratio: f64,
+}
+
+fn compute_request_health_metrics(
+    base_requests: usize,
+    request_attempts_total: usize,
+    retry_attempts_total: usize,
+    rate_limit_attempts_total: usize,
+    budget_denied_total: usize,
+    budget_wait_ms_total: u64,
+) -> RequestHealthMetrics {
+    let retry_amplification = if base_requests == 0 {
+        0.0
+    } else {
+        request_attempts_total as f64 / base_requests as f64
+    };
+    let rate_limit_ratio = if request_attempts_total == 0 {
+        0.0
+    } else {
+        rate_limit_attempts_total as f64 / request_attempts_total as f64
+    };
+    let budget_denied_ratio = if request_attempts_total == 0 {
+        0.0
+    } else {
+        budget_denied_total as f64 / request_attempts_total as f64
+    };
+
+    RequestHealthMetrics {
+        request_attempts_total,
+        retry_attempts_total,
+        rate_limit_attempts_total,
+        budget_denied_total,
+        budget_wait_ms_total,
+        retry_amplification,
+        rate_limit_ratio,
+        budget_denied_ratio,
+    }
+}
+
+fn merge_top_of_book_fetch_telemetry(
+    metrics: &mut RequestHealthMetrics,
+    telemetry: TopOfBookFetchTelemetry,
+) {
+    metrics.request_attempts_total = metrics
+        .request_attempts_total
+        .saturating_add(telemetry.attempts);
+    metrics.retry_attempts_total = metrics
+        .retry_attempts_total
+        .saturating_add(telemetry.retry_attempts);
+    metrics.rate_limit_attempts_total = metrics
+        .rate_limit_attempts_total
+        .saturating_add(telemetry.rate_limit_attempts);
+    metrics.budget_denied_total = metrics
+        .budget_denied_total
+        .saturating_add(telemetry.budget_denied_attempts);
+    metrics.budget_wait_ms_total = metrics
+        .budget_wait_ms_total
+        .saturating_add(telemetry.budget_wait_ms_total);
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -1428,7 +1759,7 @@ fn build_complement_monitor_exit_opportunity(
                 "exit_max_hold_ms": policy.exit_max_hold_ms,
                 "force_exit": force_exit,
                 "raw_edge_after_fee_bps": raw_edge_after_fee_bps,
-                "monitor_poll_interval_ms": COMPLEMENT_MONITOR_POLL_INTERVAL_MS,
+                "monitor_poll_interval_ms": COMPLEMENT_MONITOR_MIN_REFRESH_INTERVAL_MS,
             },
             "bundle": {
                 "bundle_id": format!("bundle-complement-monitor-exit-{opportunity_seq}"),
@@ -1546,10 +1877,86 @@ fn apply_complement_monitor_command(
     }
 }
 
+fn saturating_add_ms(base_ms: i64, delta_ms: u64) -> i64 {
+    match i64::try_from(delta_ms) {
+        Ok(delta) => base_ms.saturating_add(delta),
+        Err(_) => i64::MAX,
+    }
+}
+
+fn reserve_next_monitor_refresh(
+    schedule: &mut HashMap<String, i64>,
+    key: &str,
+    now_ms: i64,
+    min_refresh_interval_ms: u64,
+) {
+    schedule.insert(
+        key.to_string(),
+        saturating_add_ms(now_ms, min_refresh_interval_ms),
+    );
+}
+
+fn complement_monitor_exit_deadline_ts_ms(
+    position: &ComplementTrackedPosition,
+    exit_policy: ComplementExitPolicy,
+) -> i64 {
+    let max_hold_deadline = saturating_add_ms(position.opened_ts_ms, exit_policy.exit_max_hold_ms);
+    match position.pair_end_ts_ms {
+        Some(end_ts_ms) if end_ts_ms > 0 => end_ts_ms.min(max_hold_deadline),
+        _ => max_hold_deadline,
+    }
+}
+
+fn reconcile_complement_monitor_schedule(
+    positions: &HashMap<String, ComplementTrackedPosition>,
+    schedule: &mut HashMap<String, i64>,
+    now_ms: i64,
+) {
+    schedule.retain(|pair_key, _| positions.contains_key(pair_key));
+    for (pair_key, position) in positions {
+        if position.pending_exit || position.remaining_size <= Decimal::ZERO {
+            schedule.remove(pair_key);
+        } else {
+            schedule.entry(pair_key.clone()).or_insert(now_ms);
+        }
+    }
+}
+
+fn select_due_complement_positions(
+    positions: &HashMap<String, ComplementTrackedPosition>,
+    schedule: &HashMap<String, i64>,
+    now_ms: i64,
+    exit_policy: ComplementExitPolicy,
+) -> (Vec<String>, usize) {
+    let mut due_positions = Vec::new();
+    for (pair_key, position) in positions {
+        if position.pending_exit || position.remaining_size <= Decimal::ZERO {
+            continue;
+        }
+        let next_refresh_ts_ms = schedule.get(pair_key).copied().unwrap_or(0);
+        if next_refresh_ts_ms > now_ms {
+            continue;
+        }
+        due_positions.push((
+            pair_key.clone(),
+            complement_monitor_exit_deadline_ts_ms(position, exit_policy),
+        ));
+    }
+    due_positions.sort_by(|a, b| a.1.cmp(&b.1).then_with(|| a.0.cmp(&b.0)));
+    let total_due = due_positions.len();
+    let selected = due_positions
+        .into_iter()
+        .take(COMPLEMENT_MONITOR_MAX_WORKERS)
+        .map(|(pair_key, _)| pair_key)
+        .collect();
+    (selected, total_due)
+}
+
 fn spawn_complement_position_monitor(
     run_id: String,
     rest_url: String,
     request_timeout_ms: u64,
+    request_budget: RequestBudgetGovernor,
     exit_policy: ComplementExitPolicy,
     snapshot_path: PathBuf,
     initial_positions: Option<HashMap<String, ComplementTrackedPosition>>,
@@ -1581,11 +1988,19 @@ fn spawn_complement_position_monitor(
             }
         };
         let mut next_opportunity_seq = 1_u64;
+        let mut next_refresh_schedule_ms: HashMap<String, i64> = HashMap::new();
+        reconcile_complement_monitor_schedule(
+            &positions,
+            &mut next_refresh_schedule_ms,
+            domain::now_ms(),
+        );
 
         info!(
             event_name = "complement_monitor_started",
             run_id = %run_id,
-            poll_interval_ms = COMPLEMENT_MONITOR_POLL_INTERVAL_MS,
+            scheduler_tick_ms = COMPLEMENT_MONITOR_SCHEDULER_TICK_MS,
+            min_refresh_interval_ms = COMPLEMENT_MONITOR_MIN_REFRESH_INTERVAL_MS,
+            max_workers = COMPLEMENT_MONITOR_MAX_WORKERS,
             exit_target_sum = %exit_policy.exit_target_sum,
             exit_max_hold_ms = exit_policy.exit_max_hold_ms,
             "complement_monitor_started"
@@ -1628,41 +2043,107 @@ fn spawn_complement_position_monitor(
                                 "complement_state_persist_failed"
                             );
                         }
+                        reconcile_complement_monitor_schedule(
+                            &positions,
+                            &mut next_refresh_schedule_ms,
+                            domain::now_ms(),
+                        );
                     }
                 }
-                _ = sleep(Duration::from_millis(COMPLEMENT_MONITOR_POLL_INTERVAL_MS)) => {
+                _ = sleep(Duration::from_millis(COMPLEMENT_MONITOR_SCHEDULER_TICK_MS)) => {
                     if positions.is_empty() {
                         continue;
                     }
 
-                    let pair_keys: Vec<String> = positions.keys().cloned().collect();
-                    for pair_key in pair_keys {
+                    let now_ms = domain::now_ms();
+                    reconcile_complement_monitor_schedule(
+                        &positions,
+                        &mut next_refresh_schedule_ms,
+                        now_ms,
+                    );
+                    let (scheduled_pair_keys, total_due) = select_due_complement_positions(
+                        &positions,
+                        &next_refresh_schedule_ms,
+                        now_ms,
+                        exit_policy,
+                    );
+                    if scheduled_pair_keys.is_empty() {
+                        continue;
+                    }
+
+                    let cycle_started = std::time::Instant::now();
+                    let scheduled_positions = scheduled_pair_keys.len();
+                    let mut request_metrics = RequestHealthMetrics::default();
+                    let mut fetch_failures = 0usize;
+                    let mut rate_limit_failures = 0usize;
+                    let mut timeout_failures = 0usize;
+                    let mut join_failures = 0usize;
+                    let mut processed_positions = 0usize;
+
+                    let mut probes = JoinSet::new();
+                    for pair_key in scheduled_pair_keys {
                         let Some(position) = positions.get(&pair_key).cloned() else {
                             continue;
                         };
-                        if position.pending_exit || position.remaining_size <= Decimal::ZERO {
-                            continue;
-                        }
-
-                        let now_ms = domain::now_ms();
-                        let (leg_a_res, leg_b_res) = tokio::join!(
-                            fetch_polymarket_top_of_book(
-                                &client,
-                                &rest_url,
-                                &position.leg_a_market_id,
-                                request_timeout_ms
-                            ),
-                            fetch_polymarket_top_of_book(
-                                &client,
-                                &rest_url,
-                                &position.leg_b_market_id,
-                                request_timeout_ms
-                            )
+                        reserve_next_monitor_refresh(
+                            &mut next_refresh_schedule_ms,
+                            &pair_key,
+                            now_ms,
+                            COMPLEMENT_MONITOR_MIN_REFRESH_INTERVAL_MS,
                         );
-                        let leg_a_book = match leg_a_res {
+
+                        let client = client.clone();
+                        let rest_url = rest_url.clone();
+                        let request_budget = request_budget.clone();
+                        probes.spawn(async move {
+                            let eval_now_ms = domain::now_ms();
+                            let (leg_a_outcome, leg_b_outcome) = tokio::join!(
+                                fetch_polymarket_top_of_book_with_telemetry(
+                                    &client,
+                                    &rest_url,
+                                    &position.leg_a_market_id,
+                                    request_timeout_ms,
+                                    Some(&request_budget),
+                                ),
+                                fetch_polymarket_top_of_book_with_telemetry(
+                                    &client,
+                                    &rest_url,
+                                    &position.leg_b_market_id,
+                                    request_timeout_ms,
+                                    Some(&request_budget),
+                                )
+                            );
+                            (
+                                pair_key,
+                                position,
+                                eval_now_ms,
+                                leg_a_outcome,
+                                leg_b_outcome,
+                            )
+                        });
+                    }
+
+                    while let Some(probe_result) = probes.join_next().await {
+                        let Ok((pair_key, position, eval_now_ms, leg_a_outcome, leg_b_outcome)) = probe_result else {
+                            join_failures = join_failures.saturating_add(1);
+                            continue;
+                        };
+                        processed_positions = processed_positions.saturating_add(1);
+                        merge_top_of_book_fetch_telemetry(&mut request_metrics, leg_a_outcome.telemetry);
+                        merge_top_of_book_fetch_telemetry(&mut request_metrics, leg_b_outcome.telemetry);
+
+                        let leg_a_book = match leg_a_outcome.result {
                             Ok(Some(book)) => book,
                             Ok(None) => continue,
                             Err(err) => {
+                                fetch_failures = fetch_failures.saturating_add(1);
+                                let error_text = err.to_string();
+                                if scan_error_is_rate_limit(&error_text) {
+                                    rate_limit_failures = rate_limit_failures.saturating_add(1);
+                                }
+                                if scan_error_is_timeout(&error_text) {
+                                    timeout_failures = timeout_failures.saturating_add(1);
+                                }
                                 warn!(
                                     event_name = "complement_monitor_book_fetch_failed",
                                     run_id = %run_id,
@@ -1674,10 +2155,18 @@ fn spawn_complement_position_monitor(
                                 continue;
                             }
                         };
-                        let leg_b_book = match leg_b_res {
+                        let leg_b_book = match leg_b_outcome.result {
                             Ok(Some(book)) => book,
                             Ok(None) => continue,
                             Err(err) => {
+                                fetch_failures = fetch_failures.saturating_add(1);
+                                let error_text = err.to_string();
+                                if scan_error_is_rate_limit(&error_text) {
+                                    rate_limit_failures = rate_limit_failures.saturating_add(1);
+                                }
+                                if scan_error_is_timeout(&error_text) {
+                                    timeout_failures = timeout_failures.saturating_add(1);
+                                }
                                 warn!(
                                     event_name = "complement_monitor_book_fetch_failed",
                                     run_id = %run_id,
@@ -1697,7 +2186,7 @@ fn spawn_complement_position_monitor(
                             &leg_b_book,
                             exit_policy,
                             next_opportunity_seq,
-                            now_ms,
+                            eval_now_ms,
                         ) else {
                             continue;
                         };
@@ -1710,6 +2199,7 @@ fn spawn_complement_position_monitor(
                         if let Some(tracked) = positions.get_mut(&pair_key) {
                             tracked.pending_exit = true;
                         }
+                        next_refresh_schedule_ms.remove(&pair_key);
                         if let Err(err) = persist_complement_positions_state(
                             snapshot_path.as_path(),
                             &run_id,
@@ -1743,6 +2233,38 @@ fn spawn_complement_position_monitor(
                             "complement_monitor_exit_signal_emitted"
                         );
                     }
+
+                    let request_health = compute_request_health_metrics(
+                        scheduled_positions.saturating_mul(2),
+                        request_metrics.request_attempts_total,
+                        request_metrics.retry_attempts_total,
+                        request_metrics.rate_limit_attempts_total,
+                        request_metrics.budget_denied_total,
+                        request_metrics.budget_wait_ms_total,
+                    );
+                    let monitor_loop_latency_ms = cycle_started.elapsed().as_millis() as u64;
+                    debug!(
+                        event_name = "complement_monitor_cycle_completed",
+                        run_id = %run_id,
+                        tracked_positions = positions.len(),
+                        due_positions = total_due,
+                        scheduled_positions,
+                        processed_positions,
+                        monitor_loop_latency_ms,
+                        fetch_failures,
+                        rate_limit_failures,
+                        timeout_failures,
+                        join_failures,
+                        request_attempts_total = request_health.request_attempts_total,
+                        retry_attempts_total = request_health.retry_attempts_total,
+                        retry_amplification = request_health.retry_amplification,
+                        rate_limit_attempts_total = request_health.rate_limit_attempts_total,
+                        rate_limit_ratio = request_health.rate_limit_ratio,
+                        budget_denied_total = request_health.budget_denied_total,
+                        budget_denied_ratio = request_health.budget_denied_ratio,
+                        budget_wait_ms_total = request_health.budget_wait_ms_total,
+                        "complement_monitor_cycle_completed"
+                    );
                 }
             }
         }
@@ -1870,7 +2392,7 @@ fn build_closeout_monitor_exit_opportunity(
                 "exit_probability": Decimal::new(99, 2),
                 "fee_bps": fee_bps,
                 "closeout_window_ms": CLOSEOUT_WINDOW_MS,
-                "monitor_poll_interval_ms": CLOSEOUT_MONITOR_POLL_INTERVAL_MS,
+                "monitor_poll_interval_ms": CLOSEOUT_MONITOR_MIN_REFRESH_INTERVAL_MS,
             },
         }),
         ts_decision_ms: now_ms,
@@ -1972,10 +2494,63 @@ fn apply_closeout_monitor_command(
     }
 }
 
+fn closeout_monitor_exit_deadline_ts_ms(position: &CloseoutTrackedPosition) -> i64 {
+    if position.closeout_end_ts_ms > 0 {
+        position.closeout_end_ts_ms
+    } else {
+        i64::MAX
+    }
+}
+
+fn reconcile_closeout_monitor_schedule(
+    positions: &HashMap<String, CloseoutTrackedPosition>,
+    schedule: &mut HashMap<String, i64>,
+    now_ms: i64,
+) {
+    schedule.retain(|market_id, _| positions.contains_key(market_id));
+    for (market_id, position) in positions {
+        if position.pending_exit || position.remaining_size <= Decimal::ZERO {
+            schedule.remove(market_id);
+        } else {
+            schedule.entry(market_id.clone()).or_insert(now_ms);
+        }
+    }
+}
+
+fn select_due_closeout_positions(
+    positions: &HashMap<String, CloseoutTrackedPosition>,
+    schedule: &HashMap<String, i64>,
+    now_ms: i64,
+) -> (Vec<String>, usize) {
+    let mut due_positions = Vec::new();
+    for (market_id, position) in positions {
+        if position.pending_exit || position.remaining_size <= Decimal::ZERO {
+            continue;
+        }
+        let next_refresh_ts_ms = schedule.get(market_id).copied().unwrap_or(0);
+        if next_refresh_ts_ms > now_ms {
+            continue;
+        }
+        due_positions.push((
+            market_id.clone(),
+            closeout_monitor_exit_deadline_ts_ms(position),
+        ));
+    }
+    due_positions.sort_by(|a, b| a.1.cmp(&b.1).then_with(|| a.0.cmp(&b.0)));
+    let total_due = due_positions.len();
+    let selected = due_positions
+        .into_iter()
+        .take(CLOSEOUT_MONITOR_MAX_WORKERS)
+        .map(|(market_id, _)| market_id)
+        .collect();
+    (selected, total_due)
+}
+
 fn spawn_closeout_position_monitor(
     run_id: String,
     rest_url: String,
     request_timeout_ms: u64,
+    request_budget: RequestBudgetGovernor,
     fee_bps: i64,
     snapshot_path: PathBuf,
     initial_positions: Option<HashMap<String, CloseoutTrackedPosition>>,
@@ -2007,11 +2582,19 @@ fn spawn_closeout_position_monitor(
             }
         };
         let mut next_opportunity_seq = 1_u64;
+        let mut next_refresh_schedule_ms: HashMap<String, i64> = HashMap::new();
+        reconcile_closeout_monitor_schedule(
+            &positions,
+            &mut next_refresh_schedule_ms,
+            domain::now_ms(),
+        );
 
         info!(
             event_name = "closeout_monitor_started",
             run_id = %run_id,
-            poll_interval_ms = CLOSEOUT_MONITOR_POLL_INTERVAL_MS,
+            scheduler_tick_ms = CLOSEOUT_MONITOR_SCHEDULER_TICK_MS,
+            min_refresh_interval_ms = CLOSEOUT_MONITOR_MIN_REFRESH_INTERVAL_MS,
+            max_workers = CLOSEOUT_MONITOR_MAX_WORKERS,
             "closeout_monitor_started"
         );
 
@@ -2052,41 +2635,106 @@ fn spawn_closeout_position_monitor(
                                 "closeout_state_persist_failed"
                             );
                         }
+                        reconcile_closeout_monitor_schedule(
+                            &positions,
+                            &mut next_refresh_schedule_ms,
+                            domain::now_ms(),
+                        );
                     }
                 }
-                _ = sleep(Duration::from_millis(CLOSEOUT_MONITOR_POLL_INTERVAL_MS)) => {
+                _ = sleep(Duration::from_millis(CLOSEOUT_MONITOR_SCHEDULER_TICK_MS)) => {
                     if positions.is_empty() {
                         continue;
                     }
 
-                    let market_ids: Vec<String> = positions.keys().cloned().collect();
-                    for market_id in market_ids {
+                    let now_ms = domain::now_ms();
+                    reconcile_closeout_monitor_schedule(
+                        &positions,
+                        &mut next_refresh_schedule_ms,
+                        now_ms,
+                    );
+                    let (scheduled_market_ids, total_due) = select_due_closeout_positions(
+                        &positions,
+                        &next_refresh_schedule_ms,
+                        now_ms,
+                    );
+                    if scheduled_market_ids.is_empty() {
+                        continue;
+                    }
+
+                    let cycle_started = std::time::Instant::now();
+                    let scheduled_positions = scheduled_market_ids.len();
+                    let mut request_metrics = RequestHealthMetrics::default();
+                    let mut fetch_failures = 0usize;
+                    let mut rate_limit_failures = 0usize;
+                    let mut timeout_failures = 0usize;
+                    let mut join_failures = 0usize;
+                    let mut processed_positions = 0usize;
+
+                    let mut probes = JoinSet::new();
+                    for market_id in scheduled_market_ids {
                         let Some(position) = positions.get(&market_id).cloned() else {
                             continue;
                         };
-                        if position.pending_exit || position.remaining_size <= Decimal::ZERO {
-                            continue;
-                        }
-
-                        let now_ms = domain::now_ms();
-                        let (held_res, hedge_res) = tokio::join!(
-                            fetch_polymarket_top_of_book(
-                                &client,
-                                &rest_url,
-                                &position.market_id,
-                                request_timeout_ms
-                            ),
-                            fetch_polymarket_top_of_book(
-                                &client,
-                                &rest_url,
-                                &position.hedge_market_id,
-                                request_timeout_ms
-                            )
+                        reserve_next_monitor_refresh(
+                            &mut next_refresh_schedule_ms,
+                            &market_id,
+                            now_ms,
+                            CLOSEOUT_MONITOR_MIN_REFRESH_INTERVAL_MS,
                         );
-                        let held_book = match held_res {
+
+                        let client = client.clone();
+                        let rest_url = rest_url.clone();
+                        let request_budget = request_budget.clone();
+                        probes.spawn(async move {
+                            let eval_now_ms = domain::now_ms();
+                            let (held_outcome, hedge_outcome) = tokio::join!(
+                                fetch_polymarket_top_of_book_with_telemetry(
+                                    &client,
+                                    &rest_url,
+                                    &position.market_id,
+                                    request_timeout_ms,
+                                    Some(&request_budget),
+                                ),
+                                fetch_polymarket_top_of_book_with_telemetry(
+                                    &client,
+                                    &rest_url,
+                                    &position.hedge_market_id,
+                                    request_timeout_ms,
+                                    Some(&request_budget),
+                                )
+                            );
+                            (
+                                market_id,
+                                position,
+                                eval_now_ms,
+                                held_outcome,
+                                hedge_outcome,
+                            )
+                        });
+                    }
+
+                    while let Some(probe_result) = probes.join_next().await {
+                        let Ok((market_id, position, eval_now_ms, held_outcome, hedge_outcome)) = probe_result else {
+                            join_failures = join_failures.saturating_add(1);
+                            continue;
+                        };
+                        processed_positions = processed_positions.saturating_add(1);
+                        merge_top_of_book_fetch_telemetry(&mut request_metrics, held_outcome.telemetry);
+                        merge_top_of_book_fetch_telemetry(&mut request_metrics, hedge_outcome.telemetry);
+
+                        let held_book = match held_outcome.result {
                             Ok(Some(book)) => book,
                             Ok(None) => continue,
                             Err(err) => {
+                                fetch_failures = fetch_failures.saturating_add(1);
+                                let error_text = err.to_string();
+                                if scan_error_is_rate_limit(&error_text) {
+                                    rate_limit_failures = rate_limit_failures.saturating_add(1);
+                                }
+                                if scan_error_is_timeout(&error_text) {
+                                    timeout_failures = timeout_failures.saturating_add(1);
+                                }
                                 warn!(
                                     event_name = "closeout_monitor_book_fetch_failed",
                                     run_id = %run_id,
@@ -2097,10 +2745,18 @@ fn spawn_closeout_position_monitor(
                                 continue;
                             }
                         };
-                        let hedge_book = match hedge_res {
+                        let hedge_book = match hedge_outcome.result {
                             Ok(Some(book)) => book,
                             Ok(None) => continue,
                             Err(err) => {
+                                fetch_failures = fetch_failures.saturating_add(1);
+                                let error_text = err.to_string();
+                                if scan_error_is_rate_limit(&error_text) {
+                                    rate_limit_failures = rate_limit_failures.saturating_add(1);
+                                }
+                                if scan_error_is_timeout(&error_text) {
+                                    timeout_failures = timeout_failures.saturating_add(1);
+                                }
                                 warn!(
                                     event_name = "closeout_monitor_book_fetch_failed",
                                     run_id = %run_id,
@@ -2119,7 +2775,7 @@ fn spawn_closeout_position_monitor(
                             &hedge_book,
                             fee_bps,
                             next_opportunity_seq,
-                            now_ms,
+                            eval_now_ms,
                         ) else {
                             continue;
                         };
@@ -2132,6 +2788,7 @@ fn spawn_closeout_position_monitor(
                         if let Some(tracked) = positions.get_mut(&market_id) {
                             tracked.pending_exit = true;
                         }
+                        next_refresh_schedule_ms.remove(&market_id);
                         if let Err(err) = persist_closeout_positions_state(
                             snapshot_path.as_path(),
                             &run_id,
@@ -2159,6 +2816,38 @@ fn spawn_closeout_position_monitor(
                             "closeout_monitor_exit_signal_emitted"
                         );
                     }
+
+                    let request_health = compute_request_health_metrics(
+                        scheduled_positions.saturating_mul(2),
+                        request_metrics.request_attempts_total,
+                        request_metrics.retry_attempts_total,
+                        request_metrics.rate_limit_attempts_total,
+                        request_metrics.budget_denied_total,
+                        request_metrics.budget_wait_ms_total,
+                    );
+                    let monitor_loop_latency_ms = cycle_started.elapsed().as_millis() as u64;
+                    debug!(
+                        event_name = "closeout_monitor_cycle_completed",
+                        run_id = %run_id,
+                        tracked_positions = positions.len(),
+                        due_positions = total_due,
+                        scheduled_positions,
+                        processed_positions,
+                        monitor_loop_latency_ms,
+                        fetch_failures,
+                        rate_limit_failures,
+                        timeout_failures,
+                        join_failures,
+                        request_attempts_total = request_health.request_attempts_total,
+                        retry_attempts_total = request_health.retry_attempts_total,
+                        retry_amplification = request_health.retry_amplification,
+                        rate_limit_attempts_total = request_health.rate_limit_attempts_total,
+                        rate_limit_ratio = request_health.rate_limit_ratio,
+                        budget_denied_total = request_health.budget_denied_total,
+                        budget_denied_ratio = request_health.budget_denied_ratio,
+                        budget_wait_ms_total = request_health.budget_wait_ms_total,
+                        "closeout_monitor_cycle_completed"
+                    );
                 }
             }
         }
@@ -2885,6 +3574,57 @@ fn parse_gamma_market_records(
         .collect())
 }
 
+#[derive(Debug, Clone, Copy)]
+enum GammaFetchFailureKind {
+    RateLimit,
+    Connectivity,
+    Read,
+}
+
+impl GammaFetchFailureKind {
+    fn error_code(self) -> &'static str {
+        match self {
+            Self::RateLimit => ERROR_CODE_RATE_LIMIT,
+            Self::Connectivity => ERROR_CODE_CONNECTIVITY,
+            Self::Read => ERROR_CODE_READ,
+        }
+    }
+}
+
+fn parse_retry_after_ms(header_value: Option<&reqwest::header::HeaderValue>) -> Option<u64> {
+    let raw = header_value?.to_str().ok()?.trim();
+    if raw.is_empty() {
+        return None;
+    }
+    let secs = raw.parse::<u64>().ok()?;
+    Some(secs.saturating_mul(1_000).clamp(100, 60_000))
+}
+
+fn deterministic_jitter_ms(key: &str, attempt: usize, max_jitter_ms: u64) -> u64 {
+    if max_jitter_ms == 0 {
+        return 0;
+    }
+    let mut hasher = std::collections::hash_map::DefaultHasher::new();
+    key.hash(&mut hasher);
+    attempt.hash(&mut hasher);
+    hasher.finish() % (max_jitter_ms + 1)
+}
+
+fn gamma_retry_backoff_with_jitter_ms(base_delay_ms: u64, attempt: usize, jitter_key: &str) -> u64 {
+    let shift = (attempt.saturating_sub(1).min(6)) as u32;
+    let multiplier = 1_u64.checked_shl(shift).unwrap_or(u64::MAX);
+    let exponential = base_delay_ms
+        .max(1)
+        .saturating_mul(multiplier)
+        .min(GAMMA_FETCH_RETRY_MAX_DELAY_MS);
+    let jitter = deterministic_jitter_ms(
+        jitter_key,
+        attempt,
+        GAMMA_FETCH_RETRY_JITTER_MS.min(exponential.max(1)),
+    );
+    exponential.saturating_add(jitter)
+}
+
 async fn fetch_gamma_market_records(
     client: &Client,
     query: &[(&str, String)],
@@ -2892,41 +3632,32 @@ async fn fetch_gamma_market_records(
     context: &str,
 ) -> Result<Vec<GammaMarketRecord>> {
     let mut last_error = anyhow!("unknown gamma fetch error");
+    let mut last_error_code = ERROR_CODE_CONNECTIVITY;
     for attempt in 1..=GAMMA_FETCH_MAX_ATTEMPTS {
-        let fetch_result: Result<Vec<GammaMarketRecord>> = async {
-            let response = client
-                .get(GAMMA_MARKETS_URL)
-                .header("Accept-Encoding", "identity")
-                .query(query)
-                .timeout(Duration::from_millis(timeout_ms))
-                .send()
-                .await
-                .map_err(|e| anyhow!("gamma request failed for {context}: {e}"))?;
-
-            if !response.status().is_success() {
-                return Err(anyhow!(
-                    "gamma request failed for {context} with status {}",
-                    response.status()
-                ));
-            }
-
-            let payload_bytes = response
-                .bytes()
-                .await
-                .map_err(|e| anyhow!("failed reading gamma response for {context}: {e}"))?;
-            parse_gamma_market_records(&payload_bytes, context)
-        }
-        .await;
-
-        match fetch_result {
-            Ok(records) => return Ok(records),
+        let response = match client
+            .get(GAMMA_MARKETS_URL)
+            .header("Accept-Encoding", "identity")
+            .query(query)
+            .timeout(Duration::from_millis(timeout_ms))
+            .send()
+            .await
+        {
+            Ok(value) => value,
             Err(err) => {
-                last_error = err;
+                last_error = anyhow!("gamma request failed for {context}: {err}");
+                last_error_code = GammaFetchFailureKind::Connectivity.error_code();
                 if attempt < GAMMA_FETCH_MAX_ATTEMPTS {
-                    let delay_ms = GAMMA_FETCH_RETRY_BASE_DELAY_MS * attempt as u64;
+                    let delay_ms = gamma_retry_backoff_with_jitter_ms(
+                        GAMMA_FETCH_RETRY_BASE_DELAY_MS,
+                        attempt,
+                        context,
+                    );
                     warn!(
                         event_name = "gamma_market_fetch_retry",
                         gamma_context = %context,
+                        error_code = last_error_code,
+                        status_code = Option::<u16>::None,
+                        retry_after_ms = Option::<u64>::None,
                         attempt,
                         max_attempts = GAMMA_FETCH_MAX_ATTEMPTS,
                         retry_delay_ms = delay_ms,
@@ -2934,14 +3665,135 @@ async fn fetch_gamma_market_records(
                         "gamma_market_fetch_retry"
                     );
                     sleep(Duration::from_millis(delay_ms)).await;
+                    continue;
                 }
+                break;
+            }
+        };
+
+        let status = response.status();
+        if !status.is_success() {
+            let retry_after_ms = parse_retry_after_ms(response.headers().get(RETRY_AFTER));
+            if status == StatusCode::TOO_MANY_REQUESTS {
+                last_error =
+                    anyhow!("gamma request rate-limited for {context} with status {status}");
+                last_error_code = GammaFetchFailureKind::RateLimit.error_code();
+                if attempt < GAMMA_FETCH_MAX_ATTEMPTS {
+                    let fallback_delay_ms = gamma_retry_backoff_with_jitter_ms(
+                        GAMMA_FETCH_RETRY_BASE_DELAY_MS,
+                        attempt,
+                        context,
+                    );
+                    let delay_ms = retry_after_ms.unwrap_or(fallback_delay_ms);
+                    warn!(
+                        event_name = "gamma_market_fetch_retry",
+                        gamma_context = %context,
+                        error_code = last_error_code,
+                        status_code = status.as_u16(),
+                        retry_after_ms,
+                        attempt,
+                        max_attempts = GAMMA_FETCH_MAX_ATTEMPTS,
+                        retry_delay_ms = delay_ms,
+                        error = %last_error,
+                        "gamma_market_fetch_retry"
+                    );
+                    sleep(Duration::from_millis(delay_ms)).await;
+                    continue;
+                }
+                break;
+            }
+
+            last_error = anyhow!("gamma request failed for {context} with status {status}");
+            last_error_code = GammaFetchFailureKind::Connectivity.error_code();
+            if status.is_server_error() && attempt < GAMMA_FETCH_MAX_ATTEMPTS {
+                let fallback_delay_ms = gamma_retry_backoff_with_jitter_ms(
+                    GAMMA_FETCH_RETRY_BASE_DELAY_MS,
+                    attempt,
+                    context,
+                );
+                let delay_ms = retry_after_ms.unwrap_or(fallback_delay_ms);
+                warn!(
+                    event_name = "gamma_market_fetch_retry",
+                    gamma_context = %context,
+                    error_code = last_error_code,
+                    status_code = status.as_u16(),
+                    retry_after_ms,
+                    attempt,
+                    max_attempts = GAMMA_FETCH_MAX_ATTEMPTS,
+                    retry_delay_ms = delay_ms,
+                    error = %last_error,
+                    "gamma_market_fetch_retry"
+                );
+                sleep(Duration::from_millis(delay_ms)).await;
+                continue;
+            }
+            break;
+        }
+
+        let payload_bytes = match response.bytes().await {
+            Ok(payload) => payload,
+            Err(err) => {
+                last_error = anyhow!("failed reading gamma response for {context}: {err}");
+                last_error_code = GammaFetchFailureKind::Read.error_code();
+                if attempt < GAMMA_FETCH_MAX_ATTEMPTS {
+                    let delay_ms = gamma_retry_backoff_with_jitter_ms(
+                        GAMMA_FETCH_RETRY_BASE_DELAY_MS,
+                        attempt,
+                        context,
+                    );
+                    warn!(
+                        event_name = "gamma_market_fetch_retry",
+                        gamma_context = %context,
+                        error_code = last_error_code,
+                        status_code = Option::<u16>::None,
+                        retry_after_ms = Option::<u64>::None,
+                        attempt,
+                        max_attempts = GAMMA_FETCH_MAX_ATTEMPTS,
+                        retry_delay_ms = delay_ms,
+                        error = %last_error,
+                        "gamma_market_fetch_retry"
+                    );
+                    sleep(Duration::from_millis(delay_ms)).await;
+                    continue;
+                }
+                break;
+            }
+        };
+
+        match parse_gamma_market_records(&payload_bytes, context) {
+            Ok(records) => return Ok(records),
+            Err(err) => {
+                last_error = err;
+                last_error_code = GammaFetchFailureKind::Read.error_code();
+                if attempt < GAMMA_FETCH_MAX_ATTEMPTS {
+                    let delay_ms = gamma_retry_backoff_with_jitter_ms(
+                        GAMMA_FETCH_RETRY_BASE_DELAY_MS,
+                        attempt,
+                        context,
+                    );
+                    warn!(
+                        event_name = "gamma_market_fetch_retry",
+                        gamma_context = %context,
+                        error_code = last_error_code,
+                        status_code = Option::<u16>::None,
+                        retry_after_ms = Option::<u64>::None,
+                        attempt,
+                        max_attempts = GAMMA_FETCH_MAX_ATTEMPTS,
+                        retry_delay_ms = delay_ms,
+                        error = %last_error,
+                        "gamma_market_fetch_retry"
+                    );
+                    sleep(Duration::from_millis(delay_ms)).await;
+                    continue;
+                }
+                break;
             }
         }
     }
 
     Err(anyhow!(
-        "gamma request failed for {context} after {} attempts: {last_error}",
-        GAMMA_FETCH_MAX_ATTEMPTS
+        "gamma request failed for {context} after {} attempts: error_code={last_error_code}; {last_error}",
+        GAMMA_FETCH_MAX_ATTEMPTS,
     ))
 }
 
@@ -3447,28 +4299,32 @@ fn edge_bps_from_implied_cost(implied_cost: Decimal) -> i64 {
     edge.to_string().parse::<i64>().unwrap_or(0)
 }
 
-async fn evaluate_scan_seed(
-    client: &Client,
-    rest_url: &str,
-    timeout_ms: u64,
-    seed: ScanSeed,
+fn collect_unique_scan_tokens(seeds: &[ScanSeed]) -> (Vec<String>, usize) {
+    let mut unique_tokens = Vec::new();
+    let mut seen_tokens = HashSet::new();
+    for seed in seeds {
+        if seen_tokens.insert(seed.token_leg_a.clone()) {
+            unique_tokens.push(seed.token_leg_a.clone());
+        }
+        if seen_tokens.insert(seed.token_leg_b.clone()) {
+            unique_tokens.push(seed.token_leg_b.clone());
+        }
+    }
+    let reused_token_lookups = seeds
+        .len()
+        .saturating_mul(2)
+        .saturating_sub(unique_tokens.len());
+    (unique_tokens, reused_token_lookups)
+}
+
+fn evaluate_scan_seed(
+    seed: &ScanSeed,
+    leg_a_book: &TopOfBook,
+    leg_b_book: &TopOfBook,
     cfg: &AppConfig,
     mode: AutoScanMode,
-) -> Result<Option<ComplementScanCandidate>> {
-    let (book_a_res, book_b_res) = tokio::join!(
-        fetch_polymarket_top_of_book(client, rest_url, &seed.token_leg_a, timeout_ms),
-        fetch_polymarket_top_of_book(client, rest_url, &seed.token_leg_b, timeout_ms)
-    );
-
-    let leg_a_book = match book_a_res? {
-        Some(value) => value,
-        None => return Ok(None),
-    };
-    let leg_b_book = match book_b_res? {
-        Some(value) => value,
-        None => return Ok(None),
-    };
-
+    now_ms: i64,
+) -> Option<ComplementScanCandidate> {
     let ask_leg_a = leg_a_book.best_ask;
     let ask_leg_b = leg_b_book.best_ask;
     let (implied_cost, edge_bps, dominant_token_id, dominant_prob, time_to_end_ms) = match mode {
@@ -3480,20 +4336,17 @@ async fn evaluate_scan_seed(
             (implied_cost, edge_bps, None, None, None)
         }
         AutoScanMode::CloseoutProb => {
-            let Some(end_ts_ms) = seed.end_ts_ms else {
-                return Ok(None);
-            };
-            let now_ms = domain::now_ms();
+            let end_ts_ms = seed.end_ts_ms?;
             let time_to_end_ms = end_ts_ms - now_ms;
             if time_to_end_ms <= 0 || time_to_end_ms > CLOSEOUT_WINDOW_MS {
-                return Ok(None);
+                return None;
             }
 
             let mid_leg_a = (leg_a_book.best_bid + leg_a_book.best_ask) / Decimal::new(2, 0);
             let mid_leg_b = (leg_b_book.best_bid + leg_b_book.best_ask) / Decimal::new(2, 0);
             let denominator = mid_leg_a + mid_leg_b;
             if denominator <= Decimal::ZERO {
-                return Ok(None);
+                return None;
             }
 
             let prob_leg_a = mid_leg_a / denominator;
@@ -3507,7 +4360,7 @@ async fn evaluate_scan_seed(
             if dominant_prob < closeout_probability_threshold()
                 || dominant_prob >= closeout_probability_entry_ceiling()
             {
-                return Ok(None);
+                return None;
             }
 
             let fee_rate = Decimal::from(cfg.fee_bps) / Decimal::new(10_000, 0);
@@ -3523,14 +4376,14 @@ async fn evaluate_scan_seed(
         }
     };
 
-    Ok(Some(ComplementScanCandidate {
-        slug: seed.slug,
-        question: seed.question,
+    Some(ComplementScanCandidate {
+        slug: seed.slug.clone(),
+        question: seed.question.clone(),
         volume_24h: seed.volume_24h,
-        token_leg_a: seed.token_leg_a,
-        token_leg_b: seed.token_leg_b,
-        outcome_leg_a: seed.outcome_leg_a,
-        outcome_leg_b: seed.outcome_leg_b,
+        token_leg_a: seed.token_leg_a.clone(),
+        token_leg_b: seed.token_leg_b.clone(),
+        outcome_leg_a: seed.outcome_leg_a.clone(),
+        outcome_leg_b: seed.outcome_leg_b.clone(),
         ask_leg_a,
         ask_leg_b,
         implied_cost,
@@ -3538,10 +4391,16 @@ async fn evaluate_scan_seed(
         dominant_token_id,
         dominant_prob,
         time_to_end_ms,
-    }))
+    })
 }
 
-async fn scan_candidates(cfg: &AppConfig, mode: AutoScanMode) -> Result<ComplementScanSnapshot> {
+async fn scan_candidates(
+    cfg: &AppConfig,
+    mode: AutoScanMode,
+    request_budget: RequestBudgetGovernor,
+    worker_limit: usize,
+) -> Result<ScanCandidatesResult> {
+    let cycle_started = std::time::Instant::now();
     let client = Client::new();
     let gamma_timeout_ms = (cfg.scan_request_timeout_ms.saturating_mul(4)).max(10_000);
     let now_ms = domain::now_ms();
@@ -3583,64 +4442,81 @@ async fn scan_candidates(cfg: &AppConfig, mode: AutoScanMode) -> Result<Compleme
 
     let scanned_markets = seeds.len();
     if scanned_markets == 0 {
-        return Ok(ComplementScanSnapshot {
-            ts_ms: domain::now_ms(),
-            scanned_markets: 0,
-            candidates: Vec::new(),
+        return Ok(ScanCandidatesResult {
+            snapshot: ComplementScanSnapshot {
+                ts_ms: domain::now_ms(),
+                scanned_markets: 0,
+                candidates: Vec::new(),
+            },
+            stats: ScanCycleStats::default(),
         });
     }
 
-    let mut candidates = Vec::new();
-    let mut join_set = JoinSet::new();
-    let worker_limit = match mode {
-        AutoScanMode::CloseoutProb => cfg.scan_max_workers.clamp(1, CLOSEOUT_SCAN_WORKER_CAP),
-        AutoScanMode::ComplementArb
-        | AutoScanMode::ComplementArbMid
-        | AutoScanMode::ComplementArb5m => cfg.scan_max_workers.max(1),
-    };
-    let mut in_flight = 0usize;
-    let mut seed_iter = seeds.into_iter();
-    let mut seed_failures = 0usize;
-    let mut seed_failure_examples: Vec<String> = Vec::new();
-    let mut join_failures = 0usize;
-    let mut join_failure_examples: Vec<String> = Vec::new();
+    let (unique_tokens, reused_token_lookups) = collect_unique_scan_tokens(&seeds);
+    let unique_token_fetches = unique_tokens.len();
 
-    while in_flight < worker_limit {
-        let Some(seed) = seed_iter.next() else {
+    let effective_worker_limit = worker_limit.max(1).min(unique_token_fetches.max(1));
+    let mut books_by_token: HashMap<String, TopOfBook> = HashMap::new();
+    let mut token_join_set = JoinSet::new();
+    let mut token_iter = unique_tokens.into_iter();
+    let mut in_flight = 0usize;
+    let mut token_fetch_failures = 0usize;
+    let mut rate_limit_failures = 0usize;
+    let mut timeout_failures = 0usize;
+    let mut token_failure_examples = Vec::new();
+    let mut join_failures = 0usize;
+    let mut join_failure_examples = Vec::new();
+    let mut request_metrics = RequestHealthMetrics::default();
+
+    while in_flight < effective_worker_limit {
+        let Some(token_id) = token_iter.next() else {
             break;
         };
         let client_for_task = client.clone();
         let rest_url = cfg.market_rest_url.clone();
         let timeout_ms = cfg.scan_request_timeout_ms;
-        let cfg_for_task = cfg.clone();
-        join_set.spawn(async move {
-            evaluate_scan_seed(
+        let request_budget_for_task = request_budget.clone();
+        token_join_set.spawn(async move {
+            let outcome = fetch_polymarket_top_of_book_with_telemetry(
                 &client_for_task,
                 &rest_url,
+                &token_id,
                 timeout_ms,
-                seed,
-                &cfg_for_task,
-                mode,
+                Some(&request_budget_for_task),
             )
-            .await
+            .await;
+            (token_id, outcome)
         });
         in_flight += 1;
     }
 
     while in_flight > 0 {
-        let joined = join_set
+        let joined = token_join_set
             .join_next()
             .await
-            .ok_or_else(|| anyhow!("scan worker set unexpectedly empty"))?;
+            .ok_or_else(|| anyhow!("scan token worker set unexpectedly empty"))?;
         in_flight -= 1;
-
         match joined {
-            Ok(Ok(Some(candidate))) => candidates.push(candidate),
-            Ok(Ok(None)) => {}
-            Ok(Err(err)) => {
-                seed_failures = seed_failures.saturating_add(1);
-                if seed_failure_examples.len() < 3 {
-                    seed_failure_examples.push(err.to_string());
+            Ok((token_id, outcome)) => {
+                merge_top_of_book_fetch_telemetry(&mut request_metrics, outcome.telemetry);
+                match outcome.result {
+                    Ok(Some(book)) => {
+                        books_by_token.insert(token_id, book);
+                    }
+                    Ok(None) => {}
+                    Err(err) => {
+                        token_fetch_failures = token_fetch_failures.saturating_add(1);
+                        let error_text = err.to_string();
+                        if scan_error_is_rate_limit(&error_text) {
+                            rate_limit_failures = rate_limit_failures.saturating_add(1);
+                        }
+                        if scan_error_is_timeout(&error_text) {
+                            timeout_failures = timeout_failures.saturating_add(1);
+                        }
+                        if token_failure_examples.len() < 3 {
+                            token_failure_examples.push(format!("{token_id}: {error_text}"));
+                        }
+                    }
                 }
             }
             Err(err) => {
@@ -3651,38 +4527,57 @@ async fn scan_candidates(cfg: &AppConfig, mode: AutoScanMode) -> Result<Compleme
             }
         }
 
-        while in_flight < worker_limit {
-            let Some(seed) = seed_iter.next() else {
+        while in_flight < effective_worker_limit {
+            let Some(token_id) = token_iter.next() else {
                 break;
             };
             let client_for_task = client.clone();
             let rest_url = cfg.market_rest_url.clone();
             let timeout_ms = cfg.scan_request_timeout_ms;
-            let cfg_for_task = cfg.clone();
-            join_set.spawn(async move {
-                evaluate_scan_seed(
+            let request_budget_for_task = request_budget.clone();
+            token_join_set.spawn(async move {
+                let outcome = fetch_polymarket_top_of_book_with_telemetry(
                     &client_for_task,
                     &rest_url,
+                    &token_id,
                     timeout_ms,
-                    seed,
-                    &cfg_for_task,
-                    mode,
+                    Some(&request_budget_for_task),
                 )
-                .await
+                .await;
+                (token_id, outcome)
             });
             in_flight += 1;
         }
     }
 
-    if seed_failures > 0 {
+    if token_fetch_failures > 0 {
+        let request_health = compute_request_health_metrics(
+            unique_token_fetches,
+            request_metrics.request_attempts_total,
+            request_metrics.retry_attempts_total,
+            request_metrics.rate_limit_attempts_total,
+            request_metrics.budget_denied_total,
+            request_metrics.budget_wait_ms_total,
+        );
         warn!(
-            event_name = "candidate_scan_seed_failed",
+            event_name = "candidate_scan_book_fetch_failed",
             auto_scan_mode = ?mode,
             scanned_markets,
-            failed_count = seed_failures,
-            failure_examples = ?seed_failure_examples,
-            worker_limit,
-            "candidate_scan_seed_failed_summary"
+            unique_token_fetches,
+            failed_count = token_fetch_failures,
+            rate_limit_failures,
+            timeout_failures,
+            failure_examples = ?token_failure_examples,
+            worker_limit = effective_worker_limit,
+            request_attempts_total = request_health.request_attempts_total,
+            retry_attempts_total = request_health.retry_attempts_total,
+            retry_amplification = request_health.retry_amplification,
+            rate_limit_attempts_total = request_health.rate_limit_attempts_total,
+            rate_limit_ratio = request_health.rate_limit_ratio,
+            budget_denied_total = request_health.budget_denied_total,
+            budget_denied_ratio = request_health.budget_denied_ratio,
+            budget_wait_ms_total = request_health.budget_wait_ms_total,
+            "candidate_scan_book_fetch_failed_summary"
         );
     }
     if join_failures > 0 {
@@ -3695,6 +4590,29 @@ async fn scan_candidates(cfg: &AppConfig, mode: AutoScanMode) -> Result<Compleme
         );
     }
 
+    debug!(
+        event_name = "candidate_scan_book_cache_stats",
+        auto_scan_mode = ?mode,
+        scanned_markets,
+        unique_token_fetches,
+        reused_token_lookups,
+        "candidate_scan_book_cache_stats"
+    );
+
+    let mut candidates = Vec::new();
+    for seed in &seeds {
+        let Some(leg_a_book) = books_by_token.get(&seed.token_leg_a) else {
+            continue;
+        };
+        let Some(leg_b_book) = books_by_token.get(&seed.token_leg_b) else {
+            continue;
+        };
+        if let Some(candidate) = evaluate_scan_seed(seed, leg_a_book, leg_b_book, cfg, mode, now_ms)
+        {
+            candidates.push(candidate);
+        }
+    }
+
     candidates.sort_by(|a, b| {
         b.edge_bps
             .cmp(&a.edge_bps)
@@ -3704,10 +4622,67 @@ async fn scan_candidates(cfg: &AppConfig, mode: AutoScanMode) -> Result<Compleme
     candidates.retain(|candidate| candidate.edge_bps >= cfg.scan_min_edge_bps);
     candidates.truncate(cfg.scan_candidate_pool_size);
 
-    Ok(ComplementScanSnapshot {
-        ts_ms: domain::now_ms(),
+    let request_health = compute_request_health_metrics(
+        unique_token_fetches,
+        request_metrics.request_attempts_total,
+        request_metrics.retry_attempts_total,
+        request_metrics.rate_limit_attempts_total,
+        request_metrics.budget_denied_total,
+        request_metrics.budget_wait_ms_total,
+    );
+    let scan_cycle_latency_ms = cycle_started.elapsed().as_millis() as u64;
+
+    let stats = ScanCycleStats {
         scanned_markets,
-        candidates,
+        unique_token_fetches,
+        reused_token_lookups,
+        candidate_count: candidates.len(),
+        token_fetch_failures,
+        rate_limit_failures,
+        timeout_failures,
+        join_failures,
+        request_attempts_total: request_health.request_attempts_total,
+        retry_attempts_total: request_health.retry_attempts_total,
+        rate_limit_attempts_total: request_health.rate_limit_attempts_total,
+        budget_denied_total: request_health.budget_denied_total,
+        budget_wait_ms_total: request_health.budget_wait_ms_total,
+        scan_cycle_latency_ms,
+        retry_amplification: request_health.retry_amplification,
+        rate_limit_ratio: request_health.rate_limit_ratio,
+        budget_denied_ratio: request_health.budget_denied_ratio,
+    };
+
+    info!(
+        event_name = "candidate_scan_cycle_completed",
+        auto_scan_mode = ?mode,
+        scanned_markets = stats.scanned_markets,
+        candidate_count = stats.candidate_count,
+        unique_token_fetches = stats.unique_token_fetches,
+        reused_token_lookups = stats.reused_token_lookups,
+        token_fetch_failures = stats.token_fetch_failures,
+        rate_limit_failures = stats.rate_limit_failures,
+        timeout_failures = stats.timeout_failures,
+        join_failures = stats.join_failures,
+        effective_scan_max_workers = effective_worker_limit,
+        request_attempts_total = stats.request_attempts_total,
+        retry_attempts_total = stats.retry_attempts_total,
+        retry_amplification = stats.retry_amplification,
+        rate_limit_attempts_total = stats.rate_limit_attempts_total,
+        rate_limit_ratio = stats.rate_limit_ratio,
+        budget_denied_total = stats.budget_denied_total,
+        budget_denied_ratio = stats.budget_denied_ratio,
+        budget_wait_ms_total = stats.budget_wait_ms_total,
+        scan_cycle_latency_ms = stats.scan_cycle_latency_ms,
+        "candidate_scan_cycle_completed"
+    );
+
+    Ok(ScanCandidatesResult {
+        snapshot: ComplementScanSnapshot {
+            ts_ms: domain::now_ms(),
+            scanned_markets,
+            candidates,
+        },
+        stats,
     })
 }
 
@@ -3715,10 +4690,23 @@ async fn bootstrap_auto_candidate(
     run_id: &str,
     cfg: &AppConfig,
     mode: AutoScanMode,
+    request_budget: RequestBudgetGovernor,
 ) -> Result<ComplementScanCandidate> {
+    let mut adaptive_scan_state = AdaptiveScanState::new(cfg, mode);
     loop {
-        match scan_candidates(cfg, mode).await {
-            Ok(snapshot) => {
+        let scan_profile = adaptive_scan_state.profile();
+        match scan_candidates(
+            cfg,
+            mode,
+            request_budget.clone(),
+            scan_profile.effective_workers,
+        )
+        .await
+        {
+            Ok(scan_result) => {
+                adaptive_scan_state.register_success(run_id, &scan_result.stats);
+                let next_profile = adaptive_scan_state.profile();
+                let snapshot = scan_result.snapshot;
                 if let Some(best) = snapshot.candidates.first() {
                     return Ok(best.clone());
                 }
@@ -3728,23 +4716,33 @@ async fn bootstrap_auto_candidate(
                     run_id = %run_id,
                     auto_scan_mode = ?mode,
                     scanned_markets = snapshot.scanned_markets,
-                    retry_after_ms = cfg.scan_interval_ms,
+                    retry_after_ms = next_profile.effective_interval_ms,
+                    effective_scan_max_workers = next_profile.effective_workers,
+                    pressure_level = next_profile.pressure_level,
                     "candidate_pool_bootstrap_empty"
                 );
             }
             Err(err) => {
+                let error_text = err.to_string();
+                adaptive_scan_state.register_failure(run_id, &error_text);
+                let next_profile = adaptive_scan_state.profile();
                 warn!(
                     event_name = "candidate_pool_bootstrap_failed",
                     run_id = %run_id,
                     auto_scan_mode = ?mode,
                     error = %err,
-                    retry_after_ms = cfg.scan_interval_ms,
+                    retry_after_ms = next_profile.effective_interval_ms,
+                    effective_scan_max_workers = next_profile.effective_workers,
+                    pressure_level = next_profile.pressure_level,
                     "candidate_pool_bootstrap_failed"
                 );
             }
         }
 
-        sleep(Duration::from_millis(cfg.scan_interval_ms)).await;
+        sleep(Duration::from_millis(
+            adaptive_scan_state.profile().effective_interval_ms,
+        ))
+        .await;
     }
 }
 
@@ -3765,7 +4763,7 @@ fn should_switch_candidate(
 }
 
 async fn apply_candidate_snapshot(
-    run_id: &str,
+    env: CandidateApplyEnv<'_>,
     cfg: &mut AppConfig,
     snapshot: ComplementScanSnapshot,
     active_selection: &mut ActiveMarketSelection,
@@ -3773,6 +4771,7 @@ async fn apply_candidate_snapshot(
     strategy: &mut StrategyEngine,
     market_state: &mut MarketStateStore,
 ) -> Result<Option<AppliedCandidateUpdate>> {
+    let run_id = env.run_id;
     let top_slug = snapshot
         .candidates
         .first()
@@ -3840,18 +4839,32 @@ async fn apply_candidate_snapshot(
     next_cfg.market_ids = vec![best.token_leg_a.clone(), best.token_leg_b.clone()];
     next_cfg.market_slug = Some(best.slug.clone());
 
-    let mut next_ingestion = build_runtime(run_id, &next_cfg);
-    if let Err(err) = next_ingestion.connect().await {
-        warn!(
-            event_name = "candidate_pool_switch_connect_failed",
-            run_id = %run_id,
-            to_market_ids = ?next_cfg.market_ids,
-            to_slug = ?next_cfg.market_slug,
-            error = %err,
-            "candidate_pool_switch_connect_failed"
-        );
-        return Ok(None);
-    }
+    let mut next_ingestion = build_runtime(run_id, &next_cfg, env.book_request_budget);
+    let connect_latency_ms =
+        match connect_ingestion_with_timeout(run_id, "candidate_pool_switch", &mut next_ingestion)
+            .await
+        {
+            Ok(value) => value,
+            Err(err) => {
+                warn!(
+                    event_name = "candidate_pool_switch_connect_failed",
+                    run_id = %run_id,
+                    to_market_ids = ?next_cfg.market_ids,
+                    to_slug = ?next_cfg.market_slug,
+                    error = %err,
+                    "candidate_pool_switch_connect_failed"
+                );
+                return Ok(None);
+            }
+        };
+    info!(
+        event_name = "candidate_pool_switch_connect_succeeded",
+        run_id = %run_id,
+        to_market_ids = ?next_cfg.market_ids,
+        to_slug = ?next_cfg.market_slug,
+        connect_latency_ms,
+        "candidate_pool_switch_connect_succeeded"
+    );
 
     let strategy_build_options = match build_strategy_build_options(&next_cfg).await {
         Ok(options) => options,
@@ -3924,15 +4937,22 @@ fn spawn_candidate_scanner(
     run_id: String,
     cfg: AppConfig,
     mode: AutoScanMode,
+    request_budget: RequestBudgetGovernor,
 ) -> CandidateScannerRuntime {
     let (tx, rx) = mpsc::channel(4);
     let (control_tx, mut control_rx) = mpsc::channel(2);
     let join_handle = tokio::spawn(async move {
+        let mut adaptive_scan_state = AdaptiveScanState::new(&cfg, mode);
+        let initial_profile = adaptive_scan_state.profile();
         info!(
             event_name = "candidate_pool_scanner_started",
             run_id = %run_id,
             auto_scan_mode = ?mode,
-            scan_interval_ms = cfg.scan_interval_ms,
+            base_scan_interval_ms = cfg.scan_interval_ms,
+            base_scan_max_workers = scan_base_worker_limit(&cfg, mode),
+            scan_adaptive_max_interval_ms = cfg.scan_adaptive_max_interval_ms,
+            effective_scan_interval_ms = initial_profile.effective_interval_ms,
+            effective_scan_max_workers = initial_profile.effective_workers,
             "candidate_pool_scanner_started"
         );
         loop {
@@ -3959,17 +4979,26 @@ fn spawn_candidate_scanner(
                         }
                     }
                 }
-                _ = sleep(Duration::from_millis(cfg.scan_interval_ms)) => {
-                    match scan_candidates(&cfg, mode).await {
-                        Ok(snapshot) => {
-                            if tx.send(snapshot).await.is_err() {
+                _ = sleep(Duration::from_millis(adaptive_scan_state.profile().effective_interval_ms)) => {
+                    let scan_profile = adaptive_scan_state.profile();
+                    match scan_candidates(&cfg, mode, request_budget.clone(), scan_profile.effective_workers).await {
+                        Ok(scan_result) => {
+                            adaptive_scan_state.register_success(&run_id, &scan_result.stats);
+                            if tx.send(scan_result.snapshot).await.is_err() {
                                 break;
                             }
                         }
                         Err(err) => {
+                            let error_text = err.to_string();
+                            adaptive_scan_state.register_failure(&run_id, &error_text);
+                            let next_profile = adaptive_scan_state.profile();
                             warn!(
                                 event_name = "candidate_pool_scan_failed",
                                 run_id = %run_id,
+                                auto_scan_mode = ?mode,
+                                pressure_level = next_profile.pressure_level,
+                                effective_scan_max_workers = next_profile.effective_workers,
+                                retry_after_ms = next_profile.effective_interval_ms,
                                 error = %err,
                                 "candidate_pool_scan_failed"
                             );
@@ -4181,6 +5210,12 @@ fn parse_args() -> Result<AppConfig> {
                     .ok_or_else(|| anyhow!("--scan-interval-ms requires a value"))?;
                 cfg.scan_interval_ms = value.parse::<u64>()?;
             }
+            "--scan-adaptive-max-interval-ms" => {
+                let value = args
+                    .next()
+                    .ok_or_else(|| anyhow!("--scan-adaptive-max-interval-ms requires a value"))?;
+                cfg.scan_adaptive_max_interval_ms = value.parse::<u64>()?;
+            }
             "--scan-min-edge-bps" => {
                 let value = args
                     .next()
@@ -4204,6 +5239,18 @@ fn parse_args() -> Result<AppConfig> {
                     .next()
                     .ok_or_else(|| anyhow!("--scan-request-timeout-ms requires a value"))?;
                 cfg.scan_request_timeout_ms = value.parse::<u64>()?;
+            }
+            "--book-request-budget-rps" => {
+                let value = args
+                    .next()
+                    .ok_or_else(|| anyhow!("--book-request-budget-rps requires a value"))?;
+                cfg.book_request_budget_rps = value.parse::<usize>()?;
+            }
+            "--book-request-budget-burst" => {
+                let value = args
+                    .next()
+                    .ok_or_else(|| anyhow!("--book-request-budget-burst requires a value"))?;
+                cfg.book_request_budget_burst = value.parse::<usize>()?;
             }
             "--complement-exit-target-sum" => {
                 let value = args
@@ -4331,11 +5378,22 @@ fn parse_args() -> Result<AppConfig> {
     if cfg.scan_interval_ms == 0 {
         return Err(anyhow!("--scan-interval-ms must be > 0"));
     }
+    if cfg.scan_adaptive_max_interval_ms < cfg.scan_interval_ms {
+        return Err(anyhow!(
+            "--scan-adaptive-max-interval-ms must be >= --scan-interval-ms"
+        ));
+    }
     if cfg.scan_candidate_pool_size == 0 {
         return Err(anyhow!("--scan-candidate-pool-size must be > 0"));
     }
     if cfg.scan_request_timeout_ms == 0 {
         return Err(anyhow!("--scan-request-timeout-ms must be > 0"));
+    }
+    if cfg.book_request_budget_rps == 0 {
+        return Err(anyhow!("--book-request-budget-rps must be > 0"));
+    }
+    if cfg.book_request_budget_burst == 0 {
+        return Err(anyhow!("--book-request-budget-burst must be > 0"));
     }
     if cfg.complement_exit_target_sum <= Decimal::ZERO
         || cfg.complement_exit_target_sum > Decimal::new(2, 0)
@@ -4401,9 +5459,11 @@ fn print_help() {
            --data-integrity-alert-consecutive <N>\n\
                                          Alert rule: consecutive integrity errors threshold (default: 3)\n\
            --scan-market-limit <N>       Auto-mode scanner: gamma fetch size (default: 500)\n\
-           --scan-top-volume <N>         Auto-mode scanner: complement mode top N by volume; closeout mode scans full 2h window set (default: 120)\n\
-           --scan-max-workers <N>        Auto-mode scanner: max concurrent /book workers (default: 16)\n\
-           --scan-interval-ms <MS>       Auto-mode scanner: refresh interval (default: 15000)\n\
+           --scan-top-volume <N>         Auto-mode scanner: complement mode top N by volume; closeout mode scans full 2h window set (default: 80)\n\
+           --scan-max-workers <N>        Auto-mode scanner: max concurrent /book workers (default: 8)\n\
+           --scan-interval-ms <MS>       Auto-mode scanner: refresh interval (default: 20000)\n\
+           --scan-adaptive-max-interval-ms <MS>\n\
+                                         Auto-mode scanner: adaptive backoff cap for scan interval (default: 60000)\n\
            --scan-min-edge-bps <BPS>     Auto-mode scanner: candidate filter threshold (default: -20)\n\
            --scan-candidate-pool-size <N>\n\
                                          Auto-mode scanner: retained candidate pool size (default: 20)\n\
@@ -4411,6 +5471,10 @@ fn print_help() {
                                          Auto-mode scanner: min edge improvement to switch market (default: 2)\n\
            --scan-request-timeout-ms <MS>\n\
                                          Auto-mode scanner: per-request timeout (default: 3000)\n\
+           --book-request-budget-rps <N>\n\
+                                        Shared `/book` request budget: permits per second across scanner/monitor/recovery (default: 40)\n\
+           --book-request-budget-burst <N>\n\
+                                        Shared `/book` request budget: burst capacity (default: 40)\n\
            --complement-exit-target-sum <DECIMAL>\n\
                                         Complement monitor: emit bundle sell when sum(best_bid) reaches threshold (default: 1.0)\n\
            --complement-exit-max-hold-ms <MS>\n\
@@ -4441,6 +5505,7 @@ fn build_runtime_with_market_ids(
     run_id: &str,
     cfg: &AppConfig,
     market_ids: &[String],
+    book_request_budget: &RequestBudgetGovernor,
 ) -> IngestionRuntime {
     let market_ids = normalize_market_ids(market_ids);
     match cfg.source {
@@ -4461,7 +5526,10 @@ fn build_runtime_with_market_ids(
                 cfg.market_ws_url.clone(),
                 market_ids.clone(),
             );
-            let snapshot = PolymarketRestSnapshotClient::new(cfg.market_rest_url.clone());
+            let snapshot = PolymarketRestSnapshotClient::new_with_request_budget(
+                cfg.market_rest_url.clone(),
+                Some(book_request_budget.clone()),
+            );
             let ingestion =
                 ResilientIngestion::new(stream, snapshot, run_id.to_string(), market_ids, 500);
             IngestionRuntime::Polymarket(Box::new(ingestion))
@@ -4469,8 +5537,68 @@ fn build_runtime_with_market_ids(
     }
 }
 
-fn build_runtime(run_id: &str, cfg: &AppConfig) -> IngestionRuntime {
-    build_runtime_with_market_ids(run_id, cfg, &cfg.market_ids)
+fn build_runtime(
+    run_id: &str,
+    cfg: &AppConfig,
+    book_request_budget: &RequestBudgetGovernor,
+) -> IngestionRuntime {
+    build_runtime_with_market_ids(run_id, cfg, &cfg.market_ids, book_request_budget)
+}
+
+async fn connect_ingestion_with_timeout(
+    run_id: &str,
+    connect_phase: &str,
+    ingestion: &mut IngestionRuntime,
+) -> Result<u64> {
+    let started = Instant::now();
+    match tokio::time::timeout(
+        Duration::from_millis(INGESTION_CONNECT_TIMEOUT_MS),
+        ingestion.connect(),
+    )
+    .await
+    {
+        Ok(Ok(())) => {
+            let connect_latency_ms = started.elapsed().as_millis() as u64;
+            info!(
+                event_name = "ingestion_connect_completed",
+                run_id = %run_id,
+                connect_phase,
+                connect_latency_ms,
+                timeout_ms = INGESTION_CONNECT_TIMEOUT_MS,
+                "ingestion_connect_completed"
+            );
+            Ok(connect_latency_ms)
+        }
+        Ok(Err(err)) => {
+            let connect_latency_ms = started.elapsed().as_millis() as u64;
+            warn!(
+                event_name = "ingestion_connect_failed",
+                run_id = %run_id,
+                connect_phase,
+                connect_latency_ms,
+                timeout_ms = INGESTION_CONNECT_TIMEOUT_MS,
+                error = %err,
+                "ingestion_connect_failed"
+            );
+            Err(err)
+        }
+        Err(_) => {
+            let connect_latency_ms = started.elapsed().as_millis() as u64;
+            let err = anyhow!(
+                "ingestion connect timed out in phase={connect_phase} after {}ms",
+                INGESTION_CONNECT_TIMEOUT_MS
+            );
+            warn!(
+                event_name = "ingestion_connect_timeout",
+                run_id = %run_id,
+                connect_phase,
+                connect_latency_ms,
+                timeout_ms = INGESTION_CONNECT_TIMEOUT_MS,
+                "ingestion_connect_timeout"
+            );
+            Err(err)
+        }
+    }
 }
 
 fn max_events_limit(max_events: i64) -> Option<usize> {
@@ -4484,6 +5612,7 @@ fn max_events_limit(max_events: i64) -> Option<usize> {
 struct ClosedMarketPruneContext<'a> {
     run_id: &'a str,
     cfg: &'a AppConfig,
+    book_request_budget: &'a RequestBudgetGovernor,
     active_selection: &'a mut ActiveMarketSelection,
     ingestion: &'a mut IngestionRuntime,
     subscribed_market_ids: &'a mut Vec<String>,
@@ -4527,19 +5656,40 @@ async fn prune_closed_market_subscription(
         return false;
     }
 
-    let mut next_ingestion =
-        build_runtime_with_market_ids(run_id, cfg, &next_subscribed_market_ids);
-    if let Err(err) = next_ingestion.connect().await {
-        warn!(
-            event_name = "closed_market_unsubscribe_connect_failed",
-            run_id = %run_id,
-            closed_market_id = %closed_market_id,
-            next_market_ids = ?next_subscribed_market_ids,
-            error = %err,
-            "closed_market_unsubscribe_connect_failed"
-        );
-        return false;
-    }
+    let mut next_ingestion = build_runtime_with_market_ids(
+        run_id,
+        cfg,
+        &next_subscribed_market_ids,
+        context.book_request_budget,
+    );
+    let connect_latency_ms = match connect_ingestion_with_timeout(
+        run_id,
+        "closed_market_unsubscribe_switch",
+        &mut next_ingestion,
+    )
+    .await
+    {
+        Ok(value) => value,
+        Err(err) => {
+            warn!(
+                event_name = "closed_market_unsubscribe_connect_failed",
+                run_id = %run_id,
+                closed_market_id = %closed_market_id,
+                next_market_ids = ?next_subscribed_market_ids,
+                error = %err,
+                "closed_market_unsubscribe_connect_failed"
+            );
+            return false;
+        }
+    };
+    info!(
+        event_name = "closed_market_unsubscribe_connect_succeeded",
+        run_id = %run_id,
+        closed_market_id = %closed_market_id,
+        next_market_ids = ?next_subscribed_market_ids,
+        connect_latency_ms,
+        "closed_market_unsubscribe_connect_succeeded"
+    );
 
     if let Err(err) = context.ingestion.shutdown(2_000).await {
         warn!(
@@ -4608,6 +5758,10 @@ pub async fn run() -> Result<()> {
     let mut complement_frozen_pairs: HashMap<String, ComplementFrozenPairState> = HashMap::new();
     let closeout_state_snapshot_file = closeout_state_snapshot_path(&cfg.output_path);
     let complement_state_snapshot_file = complement_state_snapshot_path(&cfg.output_path);
+    let book_request_budget = RequestBudgetGovernor::new(RequestBudgetConfig {
+        permits_per_second: cfg.book_request_budget_rps,
+        burst: cfg.book_request_budget_burst,
+    });
 
     if matches!(cfg.source, MarketSource::Polymarket) {
         match cfg.market_select_mode {
@@ -4641,7 +5795,9 @@ pub async fn run() -> Result<()> {
             MarketSelectMode::Auto => {
                 let mode = detect_auto_scan_mode(&cfg.strategies)?;
                 auto_scan_mode = Some(mode);
-                let best = bootstrap_auto_candidate(&run_id, &cfg, mode).await?;
+                let best =
+                    bootstrap_auto_candidate(&run_id, &cfg, mode, book_request_budget.clone())
+                        .await?;
 
                 info!(
                     event_name = "candidate_pool_bootstrap",
@@ -4665,8 +5821,12 @@ pub async fn run() -> Result<()> {
                 cfg.market_slug = Some(best.slug.clone());
                 subscribed_market_ids = normalize_market_ids(&cfg.market_ids);
                 active_selection = ActiveMarketSelection::from_candidate(&best);
-                candidate_scanner =
-                    Some(spawn_candidate_scanner(run_id.clone(), cfg.clone(), mode));
+                candidate_scanner = Some(spawn_candidate_scanner(
+                    run_id.clone(),
+                    cfg.clone(),
+                    mode,
+                    book_request_budget.clone(),
+                ));
             }
         }
     }
@@ -4710,6 +5870,7 @@ pub async fn run() -> Result<()> {
             run_id.clone(),
             cfg.market_rest_url.clone(),
             cfg.scan_request_timeout_ms,
+            book_request_budget.clone(),
             cfg.fee_bps,
             closeout_state_snapshot_file.clone(),
             Some(recovered_closeout_positions),
@@ -4747,6 +5908,7 @@ pub async fn run() -> Result<()> {
             run_id.clone(),
             cfg.market_rest_url.clone(),
             cfg.scan_request_timeout_ms,
+            book_request_budget.clone(),
             ComplementExitPolicy {
                 fee_bps: cfg.fee_bps,
                 exit_target_sum: cfg.complement_exit_target_sum,
@@ -4792,23 +5954,31 @@ pub async fn run() -> Result<()> {
         scan_top_volume = cfg.scan_top_volume,
         scan_max_workers = cfg.scan_max_workers,
         scan_interval_ms = cfg.scan_interval_ms,
+        scan_adaptive_max_interval_ms = cfg.scan_adaptive_max_interval_ms,
         scan_min_edge_bps = cfg.scan_min_edge_bps,
         scan_candidate_pool_size = cfg.scan_candidate_pool_size,
         scan_switch_min_improvement_bps = cfg.scan_switch_min_improvement_bps,
         scan_request_timeout_ms = cfg.scan_request_timeout_ms,
+        book_request_budget_rps = cfg.book_request_budget_rps,
+        book_request_budget_burst = cfg.book_request_budget_burst,
         complement_exit_target_sum = %cfg.complement_exit_target_sum,
         complement_exit_max_hold_ms = cfg.complement_exit_max_hold_ms,
         background_task_restart_base_delay_ms = cfg.background_task_restart_base_delay_ms,
         background_task_restart_max_delay_ms = cfg.background_task_restart_max_delay_ms,
+        ingestion_connect_timeout_ms = INGESTION_CONNECT_TIMEOUT_MS,
         candidate_scanner_enabled = candidate_scanner.is_some(),
         closeout_monitor_running = closeout_monitor.is_some(),
         closeout_monitor_enabled = closeout_strategy_enabled && matches!(cfg.source, MarketSource::Polymarket),
-        closeout_monitor_poll_interval_ms = CLOSEOUT_MONITOR_POLL_INTERVAL_MS,
+        closeout_monitor_min_refresh_interval_ms = CLOSEOUT_MONITOR_MIN_REFRESH_INTERVAL_MS,
+        closeout_monitor_scheduler_tick_ms = CLOSEOUT_MONITOR_SCHEDULER_TICK_MS,
+        closeout_monitor_max_workers = CLOSEOUT_MONITOR_MAX_WORKERS,
         closeout_state_snapshot_path = %closeout_state_snapshot_file.display(),
         closeout_recovered_positions = closeout_open_positions.len(),
         complement_monitor_running = complement_monitor.is_some(),
         complement_monitor_enabled = complement_strategy_enabled && matches!(cfg.source, MarketSource::Polymarket),
-        complement_monitor_poll_interval_ms = COMPLEMENT_MONITOR_POLL_INTERVAL_MS,
+        complement_monitor_min_refresh_interval_ms = COMPLEMENT_MONITOR_MIN_REFRESH_INTERVAL_MS,
+        complement_monitor_scheduler_tick_ms = COMPLEMENT_MONITOR_SCHEDULER_TICK_MS,
+        complement_monitor_max_workers = COMPLEMENT_MONITOR_MAX_WORKERS,
         complement_state_snapshot_path = %complement_state_snapshot_file.display(),
         complement_recovered_positions = complement_open_positions.len(),
         complement_frozen_pairs = complement_frozen_pairs.len(),
@@ -4819,7 +5989,8 @@ pub async fn run() -> Result<()> {
         "process_started"
     );
 
-    let mut ingestion = build_runtime_with_market_ids(&run_id, &cfg, &subscribed_market_ids);
+    let mut ingestion =
+        build_runtime_with_market_ids(&run_id, &cfg, &subscribed_market_ids, &book_request_budget);
     let normalizer = SimpleEventNormalizer;
     let strategy_build_options = build_strategy_build_options(&cfg).await?;
     let mut active_market_end_ts_ms = strategy_build_options.closeout_end_ts_ms.clone();
@@ -4862,7 +6033,7 @@ pub async fn run() -> Result<()> {
     let mut stats = RunStats::default();
     let mut health = RuntimeHealth::new(domain::now_ms(), data_integrity_alert_policy);
 
-    ingestion.connect().await?;
+    connect_ingestion_with_timeout(&run_id, "startup", &mut ingestion).await?;
 
     'run: loop {
         let action = tokio::select! {
@@ -4873,7 +6044,10 @@ pub async fn run() -> Result<()> {
                         candidate_scanner_restart_deadline = None;
                         stats.candidate_pool_updates += 1;
                         if let Some(switched_candidate) = apply_candidate_snapshot(
-                            &run_id,
+                            CandidateApplyEnv {
+                                run_id: &run_id,
+                                book_request_budget: &book_request_budget,
+                            },
                             &mut cfg,
                             snapshot,
                             &mut active_selection,
@@ -4981,7 +6155,12 @@ pub async fn run() -> Result<()> {
                 candidate_scanner_restart_deadline = None;
                 if candidate_scanner.is_none() {
                     if let Some(mode) = auto_scan_mode {
-                        candidate_scanner = Some(spawn_candidate_scanner(run_id.clone(), cfg.clone(), mode));
+                        candidate_scanner = Some(spawn_candidate_scanner(
+                            run_id.clone(),
+                            cfg.clone(),
+                            mode,
+                            book_request_budget.clone(),
+                        ));
                         info!(
                             event_name = "background_task_restart_applied",
                             run_id = %run_id,
@@ -5003,6 +6182,7 @@ pub async fn run() -> Result<()> {
                         run_id.clone(),
                         cfg.market_rest_url.clone(),
                         cfg.scan_request_timeout_ms,
+                        book_request_budget.clone(),
                         cfg.fee_bps,
                         closeout_state_snapshot_file.clone(),
                         None,
@@ -5027,6 +6207,7 @@ pub async fn run() -> Result<()> {
                         run_id.clone(),
                         cfg.market_rest_url.clone(),
                         cfg.scan_request_timeout_ms,
+                        book_request_budget.clone(),
                         ComplementExitPolicy {
                             fee_bps: cfg.fee_bps,
                             exit_target_sum: cfg.complement_exit_target_sum,
@@ -5143,6 +6324,7 @@ pub async fn run() -> Result<()> {
                             let prune_context = ClosedMarketPruneContext {
                                 run_id: &run_id,
                                 cfg: &cfg,
+                                book_request_budget: &book_request_budget,
                                 active_selection: &mut active_selection,
                                 ingestion: &mut ingestion,
                                 subscribed_market_ids: &mut subscribed_market_ids,
@@ -5783,6 +6965,128 @@ mod tests {
         );
     }
 
+    #[test]
+    fn complement_monitor_scheduler_prioritizes_earliest_deadline() {
+        let mk_position = |pair_key: &str, opened_ts_ms: i64, pair_end_ts_ms: Option<i64>| {
+            ComplementTrackedPosition {
+                pair_key: pair_key.to_string(),
+                strategy_id: "complement_arb_v1".to_string(),
+                market_slug: None,
+                leg_a_market_id: format!("{pair_key}-a"),
+                leg_b_market_id: format!("{pair_key}-b"),
+                entry_cost: Decimal::new(95, 2),
+                remaining_size: Decimal::ONE,
+                opened_ts_ms,
+                pair_end_ts_ms,
+                pending_exit: false,
+            }
+        };
+
+        let mut positions = HashMap::new();
+        positions.insert("late".to_string(), mk_position("late", 1_000, Some(20_000)));
+        positions.insert(
+            "urgent".to_string(),
+            mk_position("urgent", 9_000, Some(10_100)),
+        );
+        positions.insert(
+            "not-due".to_string(),
+            mk_position("not-due", 8_000, Some(10_050)),
+        );
+
+        let now_ms = 10_000;
+        let mut schedule = HashMap::new();
+        schedule.insert("late".to_string(), now_ms - 1);
+        schedule.insert("urgent".to_string(), now_ms - 1);
+        schedule.insert("not-due".to_string(), now_ms + 5_000);
+
+        let (selected, total_due) = select_due_complement_positions(
+            &positions,
+            &schedule,
+            now_ms,
+            ComplementExitPolicy {
+                fee_bps: 0,
+                exit_target_sum: Decimal::ONE,
+                exit_max_hold_ms: 3_600_000,
+            },
+        );
+        assert_eq!(total_due, 2);
+        assert_eq!(selected.first().map(String::as_str), Some("urgent"));
+        assert!(selected.iter().all(|pair_key| pair_key != "not-due"));
+    }
+
+    #[test]
+    fn closeout_monitor_scheduler_respects_min_refresh_interval() {
+        let now_ms = 10_000;
+        let market_id = "market-a".to_string();
+        let mut positions = HashMap::new();
+        positions.insert(
+            market_id.clone(),
+            CloseoutTrackedPosition {
+                market_id: market_id.clone(),
+                hedge_market_id: "hedge-a".to_string(),
+                strategy_id: "closeout_prob_v1".to_string(),
+                market_slug: None,
+                entry_price: Decimal::new(80, 2),
+                remaining_size: Decimal::ONE,
+                opened_ts_ms: 1_000,
+                closeout_end_ts_ms: 20_000,
+                pending_exit: false,
+            },
+        );
+        let mut schedule = HashMap::new();
+        schedule.insert(market_id.clone(), now_ms - 1);
+
+        let (first_selected, _) = select_due_closeout_positions(&positions, &schedule, now_ms);
+        assert_eq!(first_selected, vec![market_id.clone()]);
+
+        reserve_next_monitor_refresh(
+            &mut schedule,
+            &market_id,
+            now_ms,
+            CLOSEOUT_MONITOR_MIN_REFRESH_INTERVAL_MS,
+        );
+        let blocked_now_ms = now_ms + CLOSEOUT_MONITOR_MIN_REFRESH_INTERVAL_MS as i64 - 1;
+        let (blocked_selected, _) =
+            select_due_closeout_positions(&positions, &schedule, blocked_now_ms);
+        assert!(blocked_selected.is_empty());
+
+        let recheck_now_ms = now_ms + CLOSEOUT_MONITOR_MIN_REFRESH_INTERVAL_MS as i64;
+        let (recheck_selected, _) =
+            select_due_closeout_positions(&positions, &schedule, recheck_now_ms);
+        assert_eq!(recheck_selected, vec![market_id]);
+    }
+
+    #[test]
+    fn closeout_monitor_scheduler_caps_parallel_positions_per_tick() {
+        let now_ms = 5_000;
+        let total_positions = CLOSEOUT_MONITOR_MAX_WORKERS + 3;
+        let mut positions = HashMap::new();
+        let mut schedule = HashMap::new();
+
+        for idx in 0..total_positions {
+            let market_id = format!("market-{idx:02}");
+            positions.insert(
+                market_id.clone(),
+                CloseoutTrackedPosition {
+                    market_id: market_id.clone(),
+                    hedge_market_id: format!("hedge-{idx:02}"),
+                    strategy_id: "closeout_prob_v1".to_string(),
+                    market_slug: None,
+                    entry_price: Decimal::new(80, 2),
+                    remaining_size: Decimal::ONE,
+                    opened_ts_ms: 1_000,
+                    closeout_end_ts_ms: 10_000 + idx as i64,
+                    pending_exit: false,
+                },
+            );
+            schedule.insert(market_id, now_ms - 1);
+        }
+
+        let (selected, total_due) = select_due_closeout_positions(&positions, &schedule, now_ms);
+        assert_eq!(total_due, total_positions);
+        assert_eq!(selected.len(), CLOSEOUT_MONITOR_MAX_WORKERS);
+    }
+
     fn tmp_snapshot_path(prefix: &str) -> PathBuf {
         let mut path = std::env::temp_dir();
         path.push(format!(
@@ -6362,10 +7666,13 @@ mod tests {
                 scan_top_volume: DEFAULT_SCAN_TOP_VOLUME,
                 scan_max_workers: DEFAULT_SCAN_MAX_WORKERS,
                 scan_interval_ms: DEFAULT_SCAN_INTERVAL_MS,
+                scan_adaptive_max_interval_ms: DEFAULT_SCAN_ADAPTIVE_MAX_INTERVAL_MS,
                 scan_min_edge_bps: DEFAULT_SCAN_MIN_EDGE_BPS,
                 scan_candidate_pool_size: DEFAULT_SCAN_CANDIDATE_POOL_SIZE,
                 scan_switch_min_improvement_bps: DEFAULT_SCAN_SWITCH_MIN_IMPROVEMENT_BPS,
                 scan_request_timeout_ms: DEFAULT_SCAN_REQUEST_TIMEOUT_MS,
+                book_request_budget_rps: DEFAULT_BOOK_REQUEST_BUDGET_RPS,
+                book_request_budget_burst: DEFAULT_BOOK_REQUEST_BUDGET_BURST,
                 complement_exit_target_sum: Decimal::ONE,
                 complement_exit_max_hold_ms: DEFAULT_COMPLEMENT_EXIT_MAX_HOLD_MS,
                 background_task_restart_base_delay_ms:
@@ -6614,6 +7921,147 @@ mod tests {
         let err = resolve_market_from_records(&records, "missing-market")
             .expect_err("should fail on unknown slug");
         assert!(err.to_string().contains("market slug not found"));
+    }
+
+    #[test]
+    fn collect_unique_scan_tokens_reuses_duplicate_legs() {
+        let seeds = vec![
+            ScanSeed {
+                slug: "slug-a".to_string(),
+                question: "q-a".to_string(),
+                volume_24h: 10.0,
+                token_leg_a: "token-a".to_string(),
+                token_leg_b: "token-b".to_string(),
+                outcome_leg_a: None,
+                outcome_leg_b: None,
+                end_ts_ms: None,
+            },
+            ScanSeed {
+                slug: "slug-b".to_string(),
+                question: "q-b".to_string(),
+                volume_24h: 9.0,
+                token_leg_a: "token-a".to_string(),
+                token_leg_b: "token-c".to_string(),
+                outcome_leg_a: None,
+                outcome_leg_b: None,
+                end_ts_ms: None,
+            },
+        ];
+
+        let (unique_tokens, reused_token_lookups) = collect_unique_scan_tokens(&seeds);
+        assert_eq!(
+            unique_tokens,
+            vec![
+                "token-a".to_string(),
+                "token-b".to_string(),
+                "token-c".to_string()
+            ]
+        );
+        assert_eq!(reused_token_lookups, 1);
+    }
+
+    #[test]
+    fn scan_worker_caps_apply_by_mode() {
+        let cfg = AppConfig {
+            scan_max_workers: 16,
+            ..AppConfig::default()
+        };
+
+        assert_eq!(
+            scan_base_worker_limit(&cfg, AutoScanMode::CloseoutProb),
+            CLOSEOUT_SCAN_WORKER_CAP
+        );
+        assert_eq!(
+            scan_base_worker_limit(&cfg, AutoScanMode::ComplementArbMid),
+            SHORT_CYCLE_SCAN_WORKER_CAP
+        );
+        assert_eq!(
+            scan_base_worker_limit(&cfg, AutoScanMode::ComplementArb5m),
+            SHORT_CYCLE_SCAN_WORKER_CAP
+        );
+        assert_eq!(
+            scan_base_worker_limit(&cfg, AutoScanMode::ComplementArb),
+            cfg.scan_max_workers
+        );
+    }
+
+    #[test]
+    fn adaptive_scan_state_load_sheds_on_failures_and_recovers() {
+        let cfg = AppConfig::default();
+        let mut state = AdaptiveScanState::new(&cfg, AutoScanMode::ComplementArb);
+        let initial = state.profile();
+        assert_eq!(initial.pressure_level, 0);
+
+        state.register_failure("run-1", "[RATE_LIMIT_ERROR] throttled");
+        let pressured = state.profile();
+        assert_eq!(pressured.pressure_level, 1);
+        assert!(pressured.effective_interval_ms > initial.effective_interval_ms);
+        assert!(pressured.effective_workers <= initial.effective_workers);
+
+        state.register_success("run-1", &ScanCycleStats::default());
+        let recovered = state.profile();
+        assert_eq!(recovered.pressure_level, 0);
+        assert_eq!(
+            recovered.effective_interval_ms,
+            initial.effective_interval_ms
+        );
+    }
+
+    #[test]
+    fn scan_error_classifier_detects_rate_limit_and_timeout() {
+        assert!(scan_error_is_rate_limit(
+            "gamma request failed: error_code=RATE_LIMIT_ERROR"
+        ));
+        assert!(!scan_error_is_rate_limit("network broken"));
+        assert!(scan_error_is_timeout(
+            "request timed out while fetching /book"
+        ));
+        assert!(scan_error_is_timeout("deadline has elapsed"));
+        assert!(!scan_error_is_timeout("connection reset by peer"));
+    }
+
+    #[test]
+    fn request_health_metrics_compute_expected_ratios() {
+        let metrics = compute_request_health_metrics(10, 14, 4, 3, 5, 800);
+        assert_eq!(metrics.request_attempts_total, 14);
+        assert_eq!(metrics.retry_attempts_total, 4);
+        assert_eq!(metrics.rate_limit_attempts_total, 3);
+        assert_eq!(metrics.budget_denied_total, 5);
+        assert_eq!(metrics.budget_wait_ms_total, 800);
+        assert!((metrics.retry_amplification - 1.4).abs() < 1e-9);
+        assert!((metrics.rate_limit_ratio - (3.0 / 14.0)).abs() < 1e-9);
+        assert!((metrics.budget_denied_ratio - (5.0 / 14.0)).abs() < 1e-9);
+    }
+
+    #[test]
+    fn merge_top_of_book_fetch_telemetry_accumulates_totals() {
+        let mut metrics = RequestHealthMetrics::default();
+        merge_top_of_book_fetch_telemetry(
+            &mut metrics,
+            TopOfBookFetchTelemetry {
+                attempts: 3,
+                retry_attempts: 2,
+                rate_limit_attempts: 1,
+                budget_denied_attempts: 2,
+                budget_wait_ms_total: 250,
+            },
+        );
+        merge_top_of_book_fetch_telemetry(
+            &mut metrics,
+            TopOfBookFetchTelemetry {
+                attempts: 1,
+                retry_attempts: 0,
+                rate_limit_attempts: 0,
+                budget_denied_attempts: 0,
+                budget_wait_ms_total: 0,
+            },
+        );
+
+        assert_eq!(metrics.request_attempts_total, 4);
+        assert_eq!(metrics.retry_attempts_total, 2);
+        assert_eq!(metrics.rate_limit_attempts_total, 1);
+        assert_eq!(metrics.budget_denied_total, 2);
+        assert_eq!(metrics.budget_wait_ms_total, 250);
     }
 
     #[test]
@@ -6949,6 +8397,25 @@ mod tests {
             parse_optional_string_field(records[0].slug.as_ref()).as_deref(),
             Some("wrapped-market")
         );
+    }
+
+    #[test]
+    fn parse_retry_after_ms_handles_delta_seconds() {
+        let value = reqwest::header::HeaderValue::from_static("3");
+        assert_eq!(parse_retry_after_ms(Some(&value)), Some(3_000));
+    }
+
+    #[test]
+    fn gamma_retry_backoff_with_jitter_scales_with_attempts() {
+        let first = gamma_retry_backoff_with_jitter_ms(250, 1, "ctx");
+        let second = gamma_retry_backoff_with_jitter_ms(250, 2, "ctx");
+        let third = gamma_retry_backoff_with_jitter_ms(250, 3, "ctx");
+
+        assert!(first >= 250);
+        assert!(second >= 500);
+        assert!(third >= 1_000);
+        assert!(second >= first);
+        assert!(third >= second);
     }
 
     #[test]

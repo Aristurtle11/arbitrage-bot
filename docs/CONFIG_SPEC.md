@@ -44,13 +44,16 @@ ws_reconnect_max_ms = 30000
 
 [scan]
 market_limit = 500
-top_volume = 120                # complement 模式按 volume 取前 N（含 complement_arb_v1/complement_arb_mid_v1/complement_arb_5m_v1）；closeout 模式扫描 2h 窗口全量集合
-max_workers = 16
-interval_ms = 15000
+top_volume = 80                 # complement 模式按 volume 取前 N（含 complement_arb_v1/complement_arb_mid_v1/complement_arb_5m_v1）；closeout 模式扫描 2h 窗口全量集合
+max_workers = 8
+interval_ms = 20000
+adaptive_max_interval_ms = 60000 # scanner 自适应降频上限（429/timeout/fetch failure 压力上升时拉长间隔）
 min_edge_bps = -20
 candidate_pool_size = 20
 switch_min_improvement_bps = 2
 request_timeout_ms = 3000
+book_request_budget_rps = 40      # scanner/monitor/recovery 共享的 `/book` 请求预算（每秒令牌）
+book_request_budget_burst = 40    # scanner/monitor/recovery 共享的 `/book` 请求突发桶容量
 complement_exit_target_sum = "1.0" # complement 持仓退出阈值：sum(best_bid) >= threshold 时触发卖出
 complement_exit_max_hold_ms = 3600000 # complement 持仓最长持有时长，超时触发去风险退出
 
@@ -119,10 +122,13 @@ data_integrity_alert_consecutive = 3
 - `--scan-top-volume` -> `scan.top_volume`（仅 complement 模式生效；closeout 模式全量扫描 2h 窗口）
 - `--scan-max-workers` -> `scan.max_workers`
 - `--scan-interval-ms` -> `scan.interval_ms`
+- `--scan-adaptive-max-interval-ms` -> `scan.adaptive_max_interval_ms`
 - `--scan-min-edge-bps` -> `scan.min_edge_bps`
 - `--scan-candidate-pool-size` -> `scan.candidate_pool_size`
 - `--scan-switch-min-improvement-bps` -> `scan.switch_min_improvement_bps`
 - `--scan-request-timeout-ms` -> `scan.request_timeout_ms`
+- `--book-request-budget-rps` -> `scan.book_request_budget_rps`
+- `--book-request-budget-burst` -> `scan.book_request_budget_burst`
 - `--complement-exit-target-sum` -> `scan.complement_exit_target_sum`
 - `--complement-exit-max-hold-ms` -> `scan.complement_exit_max_hold_ms`
 
@@ -147,7 +153,7 @@ data_integrity_alert_consecutive = 3
 - V18: 当 `strategy.enabled` 包含 `complement_arb_v1`/`complement_arb_mid_v1`/`complement_arb_5m_v1` 时，`market.subscribe_market_ids` MUST 至少包含 2 个市场 ID（成对市场）。
 - V19: `market.select_mode` MUST 在 `manual|auto` 中。
 - V20: `market.select_mode=auto` MUST 仅在 `market.source=polymarket` 下启用，且不接受手工 `subscribe_market_ids/market_slug` 输入。
-- V21: `scan.market_limit/top_volume/max_workers/interval_ms/candidate_pool_size/request_timeout_ms` MUST `> 0`。
+- V21: `scan.market_limit/top_volume/max_workers/interval_ms/adaptive_max_interval_ms/candidate_pool_size/request_timeout_ms` MUST `> 0`。
 - V22: `runtime.max_events` MUST 为 `-1`（无限运行）或正整数（有限运行）。
 - V23: 当 `strategy.enabled` 包含 `closeout_prob_v1` 时，`market.source` MUST 为 `polymarket`。
 - V24: 当 `strategy.enabled` 包含 `closeout_prob_v1` 且 `market.select_mode=manual` 时，`market.subscribe_market_ids` MUST 至少包含 2 个 token id（YES/NO 成对腿）。
@@ -158,6 +164,9 @@ data_integrity_alert_consecutive = 3
 - V28: `risk.market_reentry_lock_ms >= 0`。
 - V30: `scan.complement_exit_target_sum` MUST 在 `(0, 2]`。
 - V31: `scan.complement_exit_max_hold_ms > 0`。
+- V32: `scan.book_request_budget_rps > 0`，并作为 scanner + monitor + recovery 共享预算上限。
+- V33: `scan.book_request_budget_burst > 0`，用于控制共享预算突发容量。
+- V34: `scan.adaptive_max_interval_ms >= scan.interval_ms`，避免自适应上限低于基础扫描周期。
 
 ## 6. Secret Policy
 - MVP SHOULD 不引入真实交易密钥。

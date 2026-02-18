@@ -63,10 +63,14 @@ MVP 以结构化日志为核心，指标为最小集合。
 - `candidate_pool_switch_triggered`
 - `candidate_pool_switch_applied`
 - `candidate_pool_scan_failed`
+- `candidate_scan_cycle_completed`
+- `candidate_scan_book_fetch_failed`
+- `candidate_scan_pressure_changed`
 
 当启用 `closeout_prob_v1` 时，SHOULD 额外输出以下持仓监控事件：
 - `closeout_monitor_exit_signal_emitted`
 - `closeout_monitor_book_fetch_failed`
+- `closeout_monitor_cycle_completed`
 - `closeout_exit_skipped_no_position`
 - `closeout_monitor_stopped`
 - `closeout_state_recovery_loaded`
@@ -78,6 +82,7 @@ MVP 以结构化日志为核心，指标为最小集合。
 当启用 `complement_arb_*` 时，SHOULD 额外输出以下持仓监控事件：
 - `complement_monitor_exit_signal_emitted`
 - `complement_monitor_book_fetch_failed`
+- `complement_monitor_cycle_completed`
 - `complement_exit_skipped_no_position`
 - `complement_monitor_unbalanced_buy_fill`
 - `complement_monitor_unbalanced_sell_fill`
@@ -101,10 +106,30 @@ MVP 以结构化日志为核心，指标为最小集合。
 - `candidate_pool_scanner_shutdown_completed`
 - `closeout_monitor_shutdown_completed`
 - `complement_monitor_shutdown_completed`
+- `ingestion_connect_completed`
+- `ingestion_connect_failed`
+- `ingestion_connect_timeout`
+- `ingestion_reconnect_failed`
+- `ingestion_reconnect_succeeded`
+- `ingestion_reconnect_timeout_exceeded`
+- `recovery_snapshot_phase_completed`
+- `recovery_snapshot_phase_timeout`
+
+当触发限流/重试治理路径时，MUST 额外输出以下事件：
+- `polymarket_book_fetch_retry`
+- `polymarket_snapshot_fetch_retry`
+- `gamma_market_fetch_retry`
+- `request_budget_rate_limit_cooldown_applied`
+
+上述重试事件 MUST 包含机器可聚合字段：`error_code`、`attempt`、`max_attempts`、`retry_delay_ms`；若存在 HTTP 响应则附带 `status_code` 与 `retry_after_ms`。
+scanner 压力治理事件（`candidate_scan_cycle_completed`、`candidate_scan_book_fetch_failed`、`candidate_scan_pressure_changed`）MUST 包含可回放字段：`scanned_markets`、`candidate_count`、`unique_token_fetches`、`reused_token_lookups`、`rate_limit_failures`、`timeout_failures`、`effective_scan_max_workers`；`candidate_scan_pressure_changed` 还 MUST 包含 `pressure_level` 与 `effective_scan_interval_ms`。
+`candidate_scan_cycle_completed` 还 MUST 包含请求健康字段：`request_attempts_total`、`retry_attempts_total`、`retry_amplification`、`rate_limit_attempts_total`、`rate_limit_ratio`、`budget_denied_total`、`budget_denied_ratio`、`budget_wait_ms_total`、`scan_cycle_latency_ms`。
+monitor 周期事件（`closeout_monitor_cycle_completed`、`complement_monitor_cycle_completed`）SHOULD 包含：`due_positions`、`scheduled_positions`、`processed_positions`、`monitor_loop_latency_ms`、`fetch_failures`、`rate_limit_failures`、`timeout_failures`、`request_attempts_total`、`retry_attempts_total`、`retry_amplification`、`rate_limit_ratio`、`budget_denied_total`、`budget_denied_ratio`。
 
 当启用 debug 级别诊断时，SHOULD 输出 dedup 缓存淘汰事件：
 - `ingestion_dedup_cache_evicted`
 - `storage_dedup_cache_evicted`
+- `candidate_scan_book_cache_stats`
 
 ## 5. Minimal Metrics (MVP)
 | Metric | Type | Description |
@@ -116,6 +141,12 @@ MVP 以结构化日志为核心，指标为最小集合。
 | `arb_errors_total` | counter | 按错误类型计数 |
 | `arb_ws_reconnect_total` | counter | WS 重连次数 |
 | `arb_pipeline_latency_ms` | histogram | `event -> opportunity -> execution` 延迟 |
+| `arb_request_retry_attempts_total` | counter | 请求重试次数（scanner/monitor/recovery 聚合） |
+| `arb_request_rate_limit_ratio` | gauge | 请求中 `429` 占比 |
+| `arb_request_retry_amplification` | gauge | 请求放大比（`attempts/base_requests`） |
+| `arb_request_budget_denied_total` | counter | 预算阻塞次数（预算等待发生次数） |
+| `arb_scan_cycle_latency_ms` | histogram | scanner 周期耗时 |
+| `arb_monitor_loop_latency_ms` | histogram | closeout/complement monitor 周期耗时 |
 
 ## 6. Health Signals
 - 心跳日志：每 `heartbeat_interval_ms` 输出一次 `process_heartbeat`。
@@ -142,6 +173,7 @@ MVP 以结构化日志为核心，指标为最小集合。
 ## 8. Business Observability (Externalized)
 - 交易行为观测 SHOULD 基于 `EventStore` 持久化事件，而不是依赖持续控制台日志。
 - MVP 推荐脚本：`scripts/report-trade-activity.sh`，用于输出执行状态分布、错误码分布与 PnL 估算摘要。
+- 限流/延迟治理推荐脚本：`scripts/report-rate-limit-latency.sh`，用于聚合 `429_ratio/retry_amplification/budget_denied/scan+monitor latency` 并支持 run-to-run 对比。
 - 报告脚本 SHOULD 支持结构化输出（`--json-output`），以便 AI/CI 程序化消费。
 - SHOULD 在 runbook 中提供样例输入的 smoke 校验流程（文本 + JSON 输出字段核对）。
 - 在 `low-latency` 模式下，观测 SHOULD 以终态执行事件为主；在 `debug-replay` 模式下可使用全链路事件做深度回放分析。

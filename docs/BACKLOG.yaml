@@ -89,6 +89,16 @@ process_stages:
       - 强制退出语义、重启恢复、不平衡腿修复、组合路径集成回归全部通过
       - `M-005` 到 `M-007` 已明确完成或延后决策且有文档化依据
 
+  - id: PS-5C
+    name: Rate-Limit and Latency Hardening Priority Lane
+    status: done
+    objective: 以请求预算确定性和低延迟执行为目标，优先收敛 Polymarket/Gamma 限流风险与延迟放大风险。
+    items: [AB-042, AB-043, AB-044, AB-045, AB-046, AB-047]
+    stage_exit_criteria:
+      - `docs/RATE_LIMIT_LATENCY_PRIORITY_PLAN.md` 中 `L-001` 到 `L-004` 全部完成
+      - `/book` 与 Gamma 请求具备统一预算治理，且无持续 429 重试风暴
+      - monitor/scanner/recovery 关键循环延迟具备可观测与回归门禁
+
   - id: PS-5A
     name: Post-Paper Strategy Hardening
     status: pending
@@ -913,3 +923,114 @@ items:
     dod:
       - docs/BACKLOG.yaml updated with activation checklist
       - docs/MODEL_HARDENING_PRIORITY_PLAN.md reviewed/updated
+
+  - id: AB-042
+    title: Add global request-budget governor across scanner/monitor/recovery
+    priority: P0
+    status: done
+    type: reliability
+    dependencies: [AB-041]
+    scope:
+      - 为 Polymarket `/book`（可扩展到 Gamma）引入跨模块共享请求预算器（QPS + burst）
+      - scanner、complement monitor、closeout monitor、recovery snapshot 请求统一走预算门禁
+      - 为预算拒绝/排队行为输出结构化观测字段
+    acceptance_criteria:
+      - `/book` 请求路径可追踪到同一预算器，不存在绕过路径
+      - 预算不足时系统执行受控降频/跳过，不得阻塞或崩溃主链路
+      - 配置可显式控制预算参数并有默认值
+    dod:
+      - cargo test -p app
+      - cargo test -p adapters-market
+      - docs/ARCHITECTURE.md and docs/CONFIG_SPEC.md updated
+
+  - id: AB-043
+    title: Harden rate-limit-aware retry and backoff policy
+    priority: P0
+    status: done
+    type: reliability
+    dependencies: [AB-042]
+    scope:
+      - 将 `429` 映射到显式 `RateLimitError` 并优先消费 `Retry-After`
+      - 将线性退避升级为指数退避 + 抖动，降低同相位重试放大
+      - 为连续限流场景增加降载/熔断信号，避免请求风暴
+    acceptance_criteria:
+      - `/book` 与 Gamma 请求在 429 下可遵循 `Retry-After` 或等价安全退避策略
+      - 连续 429 场景下请求总量随时间收敛，而非放大
+      - 日志可区分网络错误与限流错误并可按 error_code 聚合
+    dod:
+      - cargo test -p adapters-market
+      - cargo test -p app
+      - docs/ERROR_POLICY.md and docs/OBSERVABILITY_SPEC.md updated
+
+  - id: AB-044
+    title: Decouple monitor polling and bound exit-signal latency
+    priority: P0
+    status: done
+    type: architecture
+    dependencies: [AB-042, AB-043]
+    scope:
+      - 将 monitor 从“按仓位串行轮询”改为“有界并发 + 调度分片”模型
+      - 为持仓检查引入最小刷新间隔与 deadline 优先级，优先保障退出路径
+      - 保持仓位状态持久化/恢复语义不回退
+    acceptance_criteria:
+      - 仓位增长时，退出信号延迟不再线性恶化
+      - monitor 请求并发受预算与上限控制，不出现无界 fan-out
+      - 现有 complement/closeout 恢复与资金回笼回归全部通过
+    dod:
+      - cargo test -p app
+      - docs/ARCHITECTURE.md and docs/TEST_STRATEGY.md updated
+
+  - id: AB-045
+    title: Govern auto-scanner pressure with adaptive cadence and worker caps
+    priority: P0
+    status: done
+    type: reliability
+    dependencies: [AB-042, AB-043]
+    scope:
+      - 收紧 closeout/short-cycle 扫描默认并发与分页行为，避免高峰请求冲击
+      - 引入扫描节奏自适应降载（基于 429/timeout/retry 指标）
+      - 降低重复 token `/book` 拉取，提升候选更新效率
+    acceptance_criteria:
+      - scanner 在高压时会自动降频/降并发并保持主链路运行
+      - 候选池更新延迟在可观测阈值内，且不会因扫描风暴阻塞退出监控
+      - 扫描策略配置可解释、可调优、可回放
+    dod:
+      - cargo test -p app
+      - docs/CONFIG_SPEC.md and docs/OBSERVABILITY_SPEC.md updated
+
+  - id: AB-046
+    title: Harden recovery/switch snapshot path with timeout and budget bounds
+    priority: P1
+    status: done
+    type: reliability
+    dependencies: [AB-042, AB-043]
+    scope:
+      - 为 REST snapshot/recovery 路径补齐 timeout、错误分级与预算约束
+      - 切盘重连与恢复拉取纳入统一并发控制，避免恢复链路放大延迟
+      - 定义恢复阶段超时上限与降级事件，避免静默卡顿
+    acceptance_criteria:
+      - 异常网络场景下恢复路径可受控失败并输出明确事件
+      - recovery 不会绕过预算器并挤占主链路关键请求
+      - 切盘成功率与恢复时延可在日志/报告中追踪
+    dod:
+      - cargo test -p app
+      - cargo test -p adapters-market
+      - docs/ARCHITECTURE.md and docs/ERROR_POLICY.md updated
+
+  - id: AB-047
+    title: Add rate-limit and latency observability + regression guards
+    priority: P1
+    status: done
+    type: reliability
+    dependencies: [AB-044, AB-045, AB-046]
+    scope:
+      - 增加请求预算与限流健康指标（429 比例、重试膨胀、预算拒绝、循环延迟）
+      - 新增回归测试覆盖“高压请求 + 限流 + 恢复”组合路径
+      - 外置报告补充请求效率维度，形成调优闭环
+    acceptance_criteria:
+      - 关键请求健康指标可用于 run-to-run 对比与门禁判断
+      - 回归测试可稳定复现并拦截限流放大与延迟回归
+      - runbook 或报告文档包含参数调优与故障排查入口
+    dod:
+      - cargo test --all
+      - docs/OBSERVABILITY_SPEC.md and docs/TEST_STRATEGY.md updated

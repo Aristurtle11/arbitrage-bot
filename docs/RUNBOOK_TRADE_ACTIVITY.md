@@ -32,6 +32,29 @@ scripts/report-trade-activity.sh \
   --json-output data/verify/trade_activity_compare.json
 ```
 
+## Rate-Limit and Latency Report
+从结构化运行日志提取限流与延迟健康度：
+```bash
+scripts/report-rate-limit-latency.sh \
+  --input data/verify/app_debug.log \
+  --run-id <run_id> \
+  --json-output data/verify/rate_limit_latency_report.json
+```
+
+run-to-run 对比（参数调优前后）：
+```bash
+scripts/report-rate-limit-latency.sh \
+  --input data/verify/app_debug.log \
+  --run-id <baseline_run_id> \
+  --compare-run-id <candidate_run_id> \
+  --json-output data/verify/rate_limit_latency_compare.json
+```
+
+建议在 `RUST_LOG=debug` 下运行应用并落盘日志，以便包含 monitor 周期事件：
+```bash
+RUST_LOG=debug cargo run -p app -- <args...> > data/verify/app_debug.log 2>&1
+```
+
 ## Smoke Procedure (Sample Input)
 1) 先用 `verify-mvp-smoke.sh` 生成样例事件文件：
 ```bash
@@ -70,6 +93,11 @@ rg -n '"strategy_exit_trigger_breakdown"' data/verify/trade_activity_report.json
 - 拆分视图：`strategy_breakdown` 与 `strategy_exit_trigger_breakdown`（按策略/退出触发统计收益效率）
 - 运行对比：`run_strategy_comparison`（当指定 `--run-id` + `--compare-run-id` 时输出）
 
+限流与延迟报告核心字段：
+- scanner：`scan_cycle_latency_avg_ms`、`scan_rate_limit_ratio_avg`、`scan_retry_amplification_avg`
+- monitor：`monitor_loop_latency_avg_ms`、`monitor_rate_limit_ratio_avg`
+- 请求健康：`rate_limit_ratio`、`retry_amplification`、`budget_denied_ratio`、`budget_wait_ms_total`
+
 ## Mode Notes
 - `low-latency`：默认只保留终态执行事件（`filled/cancelled/rejected/expired`），报告更偏向运行级统计。
 - `debug-replay`：保留全链路事件（market/opportunity/execution），报告可结合回放做精细排查。
@@ -81,3 +109,5 @@ rg -n '"strategy_exit_trigger_breakdown"' data/verify/trade_activity_report.json
    先执行 `scripts/verify-mvp-smoke.sh`，确认上游事件链路正常，再检查输入文件是否只包含 `market` 事件。
 3. 指标异常（例如 fill ratio 长期接近 0）
    重点检查策略机会字段与执行输入（`signal.suggested_size`、`market_snapshot.bid_size/ask_size`）是否缺失或异常。
+4. 限流/延迟异常（`rate_limit_ratio` 或 `budget_denied_ratio` 持续偏高）
+   先降低 `--scan-max-workers`、拉长 `--scan-interval-ms`，再评估是否需要提升 `--book-request-budget-rps/--book-request-budget-burst`。

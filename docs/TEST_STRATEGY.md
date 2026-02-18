@@ -42,6 +42,11 @@ MVP 关注稳定性和可回归，不以性能压测为主。
 - 套利策略校验：`complement_arb_v1` 需覆盖“成对 legs 就绪才发机会”“阈值抑制 no-op”“双腿配置缺失报错”；`complement_arb_mid_v1/complement_arb_5m_v1` 需覆盖 recurrence 过滤（`15m|hourly` 与 `5m`）与候选查询时间窗（未来 1h）。
 - 尾盘高胜率策略校验：`closeout_prob_v1` 需覆盖“2h 时间窗 gating”“dominant leg 概率阈值（`0.8 < p < 0.98`）”“扣费后正边际 gating”“`p>=0.99` 提前止盈卖出信号”。
 - 互补仓位退出监控校验：`complement_arb_*` buy fill 后需登记 pair 持仓；当 `sum(best_bid)` 达阈值或持仓超时需发出 bundle sell；卖单终态需回写持仓并释放资金。
+- 监控调度校验（AB-044）：closeout/complement monitor 需覆盖“deadline 优先选取 + 最小刷新间隔 gating + 每轮 worker cap 并发上限”路径，验证仓位增长时不会退化为全仓位串行轮询。
+- 扫描压力治理校验（AB-045）：auto scanner 需覆盖“closeout/short-cycle worker cap”“单周期 token `/book` 去重缓存”“429/timeout/fetch failure 压力下自适应降频降并发并可恢复”路径。
+- 恢复路径硬化校验（AB-046）：REST snapshot/recovery 需覆盖“请求超时 + 错误分级（含 `RECOVERY_TIMEOUT`）+ 429 重试/预算反馈”；reconnect 需覆盖“最大恢复时长上限触发受控失败”路径。
+- 限流与延迟观测回归（AB-047）：`/book` 拉取 telemetry 需覆盖“attempt/retry/429/budget-wait”计数；scanner 周期事件需覆盖 `retry_amplification/rate_limit_ratio/budget_denied_ratio/scan_cycle_latency_ms`；closeout/complement monitor 周期需覆盖 `monitor_loop_latency_ms` 与请求健康字段。
+- 外置限流报告 smoke（AB-047）：`report-rate-limit-latency.sh` 需覆盖“文本 + JSON 输出字段存在性”与 run-to-run 对比路径。
 - 持仓快照恢复校验：complement/closeout monitor 的仓位快照在重启后需恢复 open positions；无效或重复记录需跳过，跨 run 恢复需清除 `pending_exit`。
 - 组合回归门禁（AB-038）：同一集成用例 MUST 同时覆盖 complement `target/max_hold/market_end` 退出触发、重启后仓位恢复继续退出、卖出后资金回笼可复用、重复卖出抑制（不重复下单/不重复执行事件）。
 - 不平衡腿修复校验：当 complement bundle buy/sell 出现腿成交不平衡时，系统需触发 `complement_repair_v1` 单腿去风险卖出；修复失败时需进入 frozen pair fail-safe 并阻止同 pair 新开仓。

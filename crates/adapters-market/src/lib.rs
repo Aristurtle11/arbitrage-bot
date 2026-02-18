@@ -11,14 +11,17 @@ use domain::{
     RawSnapshot, SnapshotClient,
 };
 use futures_util::{SinkExt, StreamExt};
-use reqwest::Client;
+use reqwest::{header::RETRY_AFTER, Client, StatusCode};
 use rust_decimal::Decimal;
 use serde_json::Value;
 use std::collections::{HashSet, VecDeque};
+use std::hash::{Hash, Hasher};
 use std::str::FromStr;
-use std::time::Duration;
+use std::sync::Arc;
+use std::time::{Duration, Instant as StdInstant};
 use tokio::net::TcpStream;
-use tokio::time::sleep;
+use tokio::sync::Mutex;
+use tokio::time::{sleep, timeout};
 use tokio_tungstenite::{connect_async, tungstenite::Message, MaybeTlsStream, WebSocketStream};
 use tracing::{debug, info, warn};
 
@@ -26,7 +29,232 @@ type WsConnection = WebSocketStream<MaybeTlsStream<TcpStream>>;
 
 const DEFAULT_TOP_OF_BOOK_FETCH_MAX_ATTEMPTS: usize = 3;
 const DEFAULT_TOP_OF_BOOK_FETCH_RETRY_BASE_DELAY_MS: u64 = 150;
+const DEFAULT_TOP_OF_BOOK_FETCH_RETRY_MAX_DELAY_MS: u64 = 2_500;
+const DEFAULT_TOP_OF_BOOK_FETCH_RETRY_JITTER_MS: u64 = 120;
+const DEFAULT_REST_SNAPSHOT_FETCH_TIMEOUT_MS: u64 = 3_000;
+const DEFAULT_REST_SNAPSHOT_FETCH_MAX_ATTEMPTS: usize = 3;
+const DEFAULT_REST_SNAPSHOT_FETCH_RETRY_BASE_DELAY_MS: u64 = 200;
+const DEFAULT_RECOVERY_CONNECT_TIMEOUT_MS: u64 = 6_000;
+const DEFAULT_RECOVERY_SNAPSHOT_PHASE_TIMEOUT_MS: u64 = 12_000;
+const DEFAULT_RECOVERY_RECONNECT_MAX_ELAPSED_MS: u64 = 30_000;
+const REQUEST_BUDGET_RATE_LIMIT_MAX_COOLDOWN_MS: u64 = 10_000;
 const DEFAULT_DEDUP_CACHE_CAPACITY: usize = 100_000;
+const ERROR_CODE_CONNECTIVITY: &str = "CONNECTIVITY_ERROR";
+const ERROR_CODE_RATE_LIMIT: &str = "RATE_LIMIT_ERROR";
+const ERROR_CODE_READ: &str = "READ_ERROR";
+const ERROR_CODE_RECOVERY_TIMEOUT: &str = "RECOVERY_TIMEOUT";
+
+#[derive(Debug, Clone, Copy)]
+pub struct RequestBudgetConfig {
+    pub permits_per_second: usize,
+    pub burst: usize,
+}
+
+impl RequestBudgetConfig {
+    pub fn sanitized(self) -> Self {
+        Self {
+            permits_per_second: self.permits_per_second.max(1),
+            burst: self.burst.max(1),
+        }
+    }
+}
+
+#[derive(Debug)]
+struct RequestBudgetState {
+    available_tokens: f64,
+    last_refill: StdInstant,
+    rate_limit_cooldown_until: Option<StdInstant>,
+}
+
+impl RequestBudgetState {
+    fn new(config: RequestBudgetConfig) -> Self {
+        Self {
+            available_tokens: config.burst as f64,
+            last_refill: StdInstant::now(),
+            rate_limit_cooldown_until: None,
+        }
+    }
+
+    fn refill(&mut self, config: RequestBudgetConfig) {
+        let now = StdInstant::now();
+        let elapsed_secs = now.duration_since(self.last_refill).as_secs_f64();
+        if elapsed_secs <= 0.0 {
+            return;
+        }
+
+        let refill = elapsed_secs * config.permits_per_second as f64;
+        self.available_tokens = (self.available_tokens + refill).min(config.burst as f64);
+        self.last_refill = now;
+    }
+}
+
+#[derive(Clone)]
+pub struct RequestBudgetGovernor {
+    config: RequestBudgetConfig,
+    state: Arc<Mutex<RequestBudgetState>>,
+}
+
+impl RequestBudgetGovernor {
+    pub fn new(config: RequestBudgetConfig) -> Self {
+        let config = config.sanitized();
+        Self {
+            config,
+            state: Arc::new(Mutex::new(RequestBudgetState::new(config))),
+        }
+    }
+
+    pub fn permits_per_second(&self) -> usize {
+        self.config.permits_per_second
+    }
+
+    pub fn burst(&self) -> usize {
+        self.config.burst
+    }
+
+    pub async fn acquire(&self, budget_name: &str, request_key: &str) -> Duration {
+        let mut total_wait = Duration::ZERO;
+
+        loop {
+            let wait_duration = {
+                let mut state = self.state.lock().await;
+                state.refill(self.config);
+                if let Some(cooldown_until) = state.rate_limit_cooldown_until {
+                    let now = StdInstant::now();
+                    if cooldown_until > now {
+                        Some(cooldown_until.duration_since(now))
+                    } else {
+                        state.rate_limit_cooldown_until = None;
+                        None
+                    }
+                } else {
+                    None
+                }
+                .or_else(|| {
+                    if state.available_tokens >= 1.0 {
+                        state.available_tokens -= 1.0;
+                        None
+                    } else {
+                        let missing_tokens = 1.0 - state.available_tokens;
+                        let wait_secs = (missing_tokens / self.config.permits_per_second as f64)
+                            .clamp(0.001, 1.0);
+                        Some(Duration::from_secs_f64(wait_secs))
+                    }
+                })
+            };
+
+            let Some(delay) = wait_duration else {
+                if total_wait >= Duration::from_millis(200) {
+                    warn!(
+                        event_name = "request_budget_throttled",
+                        budget_name,
+                        request_key,
+                        waited_ms = total_wait.as_millis() as u64,
+                        permits_per_second = self.config.permits_per_second,
+                        burst = self.config.burst,
+                        "request_budget_throttled"
+                    );
+                } else if total_wait > Duration::ZERO {
+                    debug!(
+                        event_name = "request_budget_waited",
+                        budget_name,
+                        request_key,
+                        waited_ms = total_wait.as_millis() as u64,
+                        permits_per_second = self.config.permits_per_second,
+                        burst = self.config.burst,
+                        "request_budget_waited"
+                    );
+                }
+                return total_wait;
+            };
+
+            total_wait += delay;
+            sleep(delay).await;
+        }
+    }
+
+    pub async fn apply_rate_limit_feedback(
+        &self,
+        budget_name: &str,
+        request_key: &str,
+        retry_after: Duration,
+    ) -> Duration {
+        let retry_after = retry_after.clamp(
+            Duration::from_millis(100),
+            Duration::from_millis(REQUEST_BUDGET_RATE_LIMIT_MAX_COOLDOWN_MS),
+        );
+        let cooldown = {
+            let mut state = self.state.lock().await;
+            let now = StdInstant::now();
+            let cooldown_until = now + retry_after;
+            if let Some(existing) = state.rate_limit_cooldown_until {
+                if existing > cooldown_until {
+                    state.rate_limit_cooldown_until = Some(existing);
+                } else {
+                    state.rate_limit_cooldown_until = Some(cooldown_until);
+                }
+            } else {
+                state.rate_limit_cooldown_until = Some(cooldown_until);
+            }
+            state.available_tokens = state.available_tokens.min(0.5);
+            state.rate_limit_cooldown_until
+        };
+
+        let now = StdInstant::now();
+        let applied = cooldown
+            .map(|until| {
+                if until > now {
+                    until.duration_since(now)
+                } else {
+                    Duration::ZERO
+                }
+            })
+            .unwrap_or(retry_after);
+        warn!(
+            event_name = "request_budget_rate_limit_cooldown_applied",
+            budget_name,
+            request_key,
+            cooldown_ms = applied.as_millis() as u64,
+            permits_per_second = self.config.permits_per_second,
+            burst = self.config.burst,
+            "request_budget_rate_limit_cooldown_applied"
+        );
+        applied
+    }
+}
+
+fn parse_retry_after_ms(header_value: Option<&reqwest::header::HeaderValue>) -> Option<u64> {
+    let raw = header_value?.to_str().ok()?.trim();
+    if raw.is_empty() {
+        return None;
+    }
+    let secs = raw.parse::<u64>().ok()?;
+    Some(secs.saturating_mul(1_000).clamp(100, 60_000))
+}
+
+fn deterministic_jitter_ms(key: &str, attempt: usize, max_jitter_ms: u64) -> u64 {
+    if max_jitter_ms == 0 {
+        return 0;
+    }
+    let mut hasher = std::collections::hash_map::DefaultHasher::new();
+    key.hash(&mut hasher);
+    attempt.hash(&mut hasher);
+    hasher.finish() % (max_jitter_ms + 1)
+}
+
+fn exponential_backoff_with_jitter_ms(base_delay_ms: u64, attempt: usize, jitter_key: &str) -> u64 {
+    let shift = (attempt.saturating_sub(1).min(6)) as u32;
+    let multiplier = 1_u64.checked_shl(shift).unwrap_or(u64::MAX);
+    let exponential = base_delay_ms
+        .max(1)
+        .saturating_mul(multiplier)
+        .min(DEFAULT_TOP_OF_BOOK_FETCH_RETRY_MAX_DELAY_MS);
+    let jitter = deterministic_jitter_ms(
+        jitter_key,
+        attempt,
+        DEFAULT_TOP_OF_BOOK_FETCH_RETRY_JITTER_MS.min(exponential.max(1)),
+    );
+    exponential.saturating_add(jitter)
+}
 
 #[derive(Debug, Clone)]
 pub struct TopOfBook {
@@ -49,6 +277,65 @@ impl TopOfBookFetchPolicy {
             timeout_ms,
             max_attempts: DEFAULT_TOP_OF_BOOK_FETCH_MAX_ATTEMPTS,
             retry_base_delay_ms: DEFAULT_TOP_OF_BOOK_FETCH_RETRY_BASE_DELAY_MS,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, Default)]
+pub struct TopOfBookFetchTelemetry {
+    pub attempts: usize,
+    pub retry_attempts: usize,
+    pub rate_limit_attempts: usize,
+    pub budget_denied_attempts: usize,
+    pub budget_wait_ms_total: u64,
+}
+
+#[derive(Debug)]
+pub struct TopOfBookFetchOutcome {
+    pub result: Result<Option<TopOfBook>, IngestionError>,
+    pub telemetry: TopOfBookFetchTelemetry,
+}
+
+#[derive(Debug, Clone, Copy)]
+pub struct RestSnapshotFetchPolicy {
+    pub timeout_ms: u64,
+    pub max_attempts: usize,
+    pub retry_base_delay_ms: u64,
+}
+
+impl Default for RestSnapshotFetchPolicy {
+    fn default() -> Self {
+        Self {
+            timeout_ms: DEFAULT_REST_SNAPSHOT_FETCH_TIMEOUT_MS,
+            max_attempts: DEFAULT_REST_SNAPSHOT_FETCH_MAX_ATTEMPTS,
+            retry_base_delay_ms: DEFAULT_REST_SNAPSHOT_FETCH_RETRY_BASE_DELAY_MS,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy)]
+pub struct RecoveryPolicy {
+    pub connect_timeout_ms: u64,
+    pub snapshot_phase_timeout_ms: u64,
+    pub reconnect_max_elapsed_ms: u64,
+}
+
+impl RecoveryPolicy {
+    fn sanitized(self) -> Self {
+        Self {
+            connect_timeout_ms: self.connect_timeout_ms.max(1),
+            snapshot_phase_timeout_ms: self.snapshot_phase_timeout_ms.max(1),
+            reconnect_max_elapsed_ms: self.reconnect_max_elapsed_ms.max(1),
+        }
+    }
+}
+
+impl Default for RecoveryPolicy {
+    fn default() -> Self {
+        Self {
+            connect_timeout_ms: DEFAULT_RECOVERY_CONNECT_TIMEOUT_MS,
+            snapshot_phase_timeout_ms: DEFAULT_RECOVERY_SNAPSHOT_PHASE_TIMEOUT_MS,
+            reconnect_max_elapsed_ms: DEFAULT_RECOVERY_RECONNECT_MAX_ELAPSED_MS,
         }
     }
 }
@@ -148,12 +435,14 @@ pub async fn fetch_polymarket_top_of_book(
     rest_url: &str,
     token_id: &str,
     timeout_ms: u64,
+    request_budget: Option<&RequestBudgetGovernor>,
 ) -> Result<Option<TopOfBook>, IngestionError> {
     fetch_polymarket_top_of_book_with_policy(
         client,
         rest_url,
         token_id,
         TopOfBookFetchPolicy::with_defaults(timeout_ms),
+        request_budget,
     )
     .await
 }
@@ -163,13 +452,63 @@ pub async fn fetch_polymarket_top_of_book_with_policy(
     rest_url: &str,
     token_id: &str,
     policy: TopOfBookFetchPolicy,
+    request_budget: Option<&RequestBudgetGovernor>,
 ) -> Result<Option<TopOfBook>, IngestionError> {
+    fetch_polymarket_top_of_book_with_policy_and_telemetry(
+        client,
+        rest_url,
+        token_id,
+        policy,
+        request_budget,
+    )
+    .await
+    .result
+}
+
+pub async fn fetch_polymarket_top_of_book_with_telemetry(
+    client: &Client,
+    rest_url: &str,
+    token_id: &str,
+    timeout_ms: u64,
+    request_budget: Option<&RequestBudgetGovernor>,
+) -> TopOfBookFetchOutcome {
+    fetch_polymarket_top_of_book_with_policy_and_telemetry(
+        client,
+        rest_url,
+        token_id,
+        TopOfBookFetchPolicy::with_defaults(timeout_ms),
+        request_budget,
+    )
+    .await
+}
+
+pub async fn fetch_polymarket_top_of_book_with_policy_and_telemetry(
+    client: &Client,
+    rest_url: &str,
+    token_id: &str,
+    policy: TopOfBookFetchPolicy,
+    request_budget: Option<&RequestBudgetGovernor>,
+) -> TopOfBookFetchOutcome {
     let request_url = format!("{}/book", rest_url.trim_end_matches('/'));
     let attempts = policy.max_attempts.max(1);
-    let mut last_error =
-        IngestionError::Connection(format!("unknown /book fetch error token_id={token_id}"));
+    let mut last_error = IngestionError::Connection(format!(
+        "[{ERROR_CODE_CONNECTIVITY}] unknown /book fetch error token_id={token_id}"
+    ));
+    let mut telemetry = TopOfBookFetchTelemetry::default();
 
     for attempt in 1..=attempts {
+        telemetry.attempts = telemetry.attempts.saturating_add(1);
+        if let Some(budget) = request_budget {
+            let waited = budget.acquire("polymarket_book", token_id).await;
+            let waited_ms = waited.as_millis() as u64;
+            if waited_ms > 0 {
+                telemetry.budget_denied_attempts =
+                    telemetry.budget_denied_attempts.saturating_add(1);
+                telemetry.budget_wait_ms_total =
+                    telemetry.budget_wait_ms_total.saturating_add(waited_ms);
+            }
+        }
+
         let response = match client
             .get(&request_url)
             .query(&[("token_id", token_id)])
@@ -180,10 +519,25 @@ pub async fn fetch_polymarket_top_of_book_with_policy(
             Ok(value) => value,
             Err(err) => {
                 last_error = IngestionError::Connection(format!(
-                    "book request failed for token_id={token_id}: {err}"
+                    "[{ERROR_CODE_CONNECTIVITY}] book request failed for token_id={token_id}: {err}"
                 ));
                 if attempt < attempts {
-                    let delay_ms = policy.retry_base_delay_ms.saturating_mul(attempt as u64);
+                    telemetry.retry_attempts = telemetry.retry_attempts.saturating_add(1);
+                    let delay_ms = exponential_backoff_with_jitter_ms(
+                        policy.retry_base_delay_ms,
+                        attempt,
+                        token_id,
+                    );
+                    warn!(
+                        event_name = "polymarket_book_fetch_retry",
+                        error_code = ERROR_CODE_CONNECTIVITY,
+                        token_id,
+                        attempt,
+                        max_attempts = attempts,
+                        retry_delay_ms = delay_ms,
+                        error = %last_error,
+                        "polymarket_book_fetch_retry"
+                    );
                     sleep(Duration::from_millis(delay_ms)).await;
                     continue;
                 }
@@ -192,17 +546,77 @@ pub async fn fetch_polymarket_top_of_book_with_policy(
         };
 
         let status = response.status();
-        if status == reqwest::StatusCode::NOT_FOUND || status == reqwest::StatusCode::BAD_REQUEST {
-            return Ok(None);
+        if status == StatusCode::NOT_FOUND || status == StatusCode::BAD_REQUEST {
+            return TopOfBookFetchOutcome {
+                result: Ok(None),
+                telemetry,
+            };
         }
         if !status.is_success() {
+            let retry_after_ms = parse_retry_after_ms(response.headers().get(RETRY_AFTER));
+            if status == StatusCode::TOO_MANY_REQUESTS {
+                telemetry.rate_limit_attempts = telemetry.rate_limit_attempts.saturating_add(1);
+                last_error = IngestionError::Connection(format!(
+                    "[{ERROR_CODE_RATE_LIMIT}] book request rate-limited for token_id={token_id} with status {status}"
+                ));
+                if attempt < attempts {
+                    telemetry.retry_attempts = telemetry.retry_attempts.saturating_add(1);
+                    let fallback_delay_ms = exponential_backoff_with_jitter_ms(
+                        policy.retry_base_delay_ms,
+                        attempt,
+                        token_id,
+                    );
+                    let delay_ms = retry_after_ms.unwrap_or(fallback_delay_ms);
+                    if let Some(budget) = request_budget {
+                        budget
+                            .apply_rate_limit_feedback(
+                                "polymarket_book",
+                                token_id,
+                                Duration::from_millis(delay_ms),
+                            )
+                            .await;
+                    }
+                    warn!(
+                        event_name = "polymarket_book_fetch_retry",
+                        error_code = ERROR_CODE_RATE_LIMIT,
+                        token_id,
+                        status_code = status.as_u16(),
+                        retry_after_ms,
+                        attempt,
+                        max_attempts = attempts,
+                        retry_delay_ms = delay_ms,
+                        error = %last_error,
+                        "polymarket_book_fetch_retry"
+                    );
+                    sleep(Duration::from_millis(delay_ms)).await;
+                    continue;
+                }
+                break;
+            }
+
             last_error = IngestionError::Connection(format!(
-                "book request failed for token_id={token_id} with status {status}"
+                "[{ERROR_CODE_CONNECTIVITY}] book request failed for token_id={token_id} with status {status}"
             ));
-            let retryable =
-                status.is_server_error() || status == reqwest::StatusCode::TOO_MANY_REQUESTS;
-            if retryable && attempt < attempts {
-                let delay_ms = policy.retry_base_delay_ms.saturating_mul(attempt as u64);
+            if status.is_server_error() && attempt < attempts {
+                telemetry.retry_attempts = telemetry.retry_attempts.saturating_add(1);
+                let fallback_delay_ms = exponential_backoff_with_jitter_ms(
+                    policy.retry_base_delay_ms,
+                    attempt,
+                    token_id,
+                );
+                let delay_ms = retry_after_ms.unwrap_or(fallback_delay_ms);
+                warn!(
+                    event_name = "polymarket_book_fetch_retry",
+                    error_code = ERROR_CODE_CONNECTIVITY,
+                    token_id,
+                    status_code = status.as_u16(),
+                    retry_after_ms,
+                    attempt,
+                    max_attempts = attempts,
+                    retry_delay_ms = delay_ms,
+                    error = %last_error,
+                    "polymarket_book_fetch_retry"
+                );
                 sleep(Duration::from_millis(delay_ms)).await;
                 continue;
             }
@@ -213,10 +627,25 @@ pub async fn fetch_polymarket_top_of_book_with_policy(
             Ok(payload) => payload,
             Err(err) => {
                 last_error = IngestionError::Read(format!(
-                    "invalid /book payload for token_id={token_id}: {err}"
+                    "[{ERROR_CODE_READ}] invalid /book payload for token_id={token_id}: {err}"
                 ));
                 if attempt < attempts {
-                    let delay_ms = policy.retry_base_delay_ms.saturating_mul(attempt as u64);
+                    telemetry.retry_attempts = telemetry.retry_attempts.saturating_add(1);
+                    let delay_ms = exponential_backoff_with_jitter_ms(
+                        policy.retry_base_delay_ms,
+                        attempt,
+                        token_id,
+                    );
+                    warn!(
+                        event_name = "polymarket_book_fetch_retry",
+                        error_code = ERROR_CODE_READ,
+                        token_id,
+                        attempt,
+                        max_attempts = attempts,
+                        retry_delay_ms = delay_ms,
+                        error = %last_error,
+                        "polymarket_book_fetch_retry"
+                    );
                     sleep(Duration::from_millis(delay_ms)).await;
                     continue;
                 }
@@ -224,10 +653,16 @@ pub async fn fetch_polymarket_top_of_book_with_policy(
             }
         };
 
-        return Ok(parse_top_of_book_payload(&body));
+        return TopOfBookFetchOutcome {
+            result: Ok(parse_top_of_book_payload(&body)),
+            telemetry,
+        };
     }
 
-    Err(last_error)
+    TopOfBookFetchOutcome {
+        result: Err(last_error),
+        telemetry,
+    }
 }
 
 fn parse_timestamp_ms(value: Option<&Value>) -> i64 {
@@ -648,13 +1083,36 @@ impl SnapshotClient for MockSnapshotClient {
 pub struct PolymarketRestSnapshotClient {
     base_url: String,
     client: Client,
+    request_budget: Option<RequestBudgetGovernor>,
+    fetch_policy: RestSnapshotFetchPolicy,
 }
 
 impl PolymarketRestSnapshotClient {
     pub fn new(base_url: impl Into<String>) -> Self {
+        Self::new_with_request_budget(base_url, None)
+    }
+
+    pub fn new_with_request_budget(
+        base_url: impl Into<String>,
+        request_budget: Option<RequestBudgetGovernor>,
+    ) -> Self {
+        Self::new_with_request_budget_and_policy(
+            base_url,
+            request_budget,
+            RestSnapshotFetchPolicy::default(),
+        )
+    }
+
+    pub fn new_with_request_budget_and_policy(
+        base_url: impl Into<String>,
+        request_budget: Option<RequestBudgetGovernor>,
+        fetch_policy: RestSnapshotFetchPolicy,
+    ) -> Self {
         Self {
             base_url: base_url.into().trim_end_matches('/').to_string(),
             client: Client::new(),
+            request_budget,
+            fetch_policy,
         }
     }
 }
@@ -662,50 +1120,182 @@ impl PolymarketRestSnapshotClient {
 #[async_trait]
 impl SnapshotClient for PolymarketRestSnapshotClient {
     async fn fetch_snapshot(&self, market_id: &str) -> Result<RawSnapshot, IngestionError> {
-        let url = format!("{}/book", self.base_url);
-        let response = self
-            .client
-            .get(url)
-            .query(&[("token_id", market_id)])
-            .send()
-            .await
-            .map_err(|e| IngestionError::Connection(format!("rest request failed: {e}")))?;
+        let request_url = format!("{}/book", self.base_url);
+        let attempts = self.fetch_policy.max_attempts.max(1);
+        let mut last_error = IngestionError::Connection(format!(
+            "[{ERROR_CODE_CONNECTIVITY}] unknown rest snapshot fetch error market_id={market_id}"
+        ));
 
-        if !response.status().is_success() {
-            return Err(IngestionError::Connection(format!(
-                "rest snapshot failed with status {}",
-                response.status()
-            )));
+        for attempt in 1..=attempts {
+            if let Some(budget) = &self.request_budget {
+                budget.acquire("polymarket_book_snapshot", market_id).await;
+            }
+
+            let response = match self
+                .client
+                .get(&request_url)
+                .query(&[("token_id", market_id)])
+                .timeout(Duration::from_millis(self.fetch_policy.timeout_ms))
+                .send()
+                .await
+            {
+                Ok(value) => value,
+                Err(err) => {
+                    let error_code = if err.is_timeout() {
+                        ERROR_CODE_RECOVERY_TIMEOUT
+                    } else {
+                        ERROR_CODE_CONNECTIVITY
+                    };
+                    last_error = IngestionError::Connection(format!(
+                        "[{error_code}] rest snapshot request failed for market_id={market_id}: {err}"
+                    ));
+                    if attempt < attempts {
+                        let delay_ms = exponential_backoff_with_jitter_ms(
+                            self.fetch_policy.retry_base_delay_ms,
+                            attempt,
+                            market_id,
+                        );
+                        warn!(
+                            event_name = "polymarket_snapshot_fetch_retry",
+                            error_code,
+                            market_id,
+                            attempt,
+                            max_attempts = attempts,
+                            retry_delay_ms = delay_ms,
+                            error = %last_error,
+                            "polymarket_snapshot_fetch_retry"
+                        );
+                        sleep(Duration::from_millis(delay_ms)).await;
+                        continue;
+                    }
+                    break;
+                }
+            };
+
+            let status = response.status();
+            if !status.is_success() {
+                let retry_after_ms = parse_retry_after_ms(response.headers().get(RETRY_AFTER));
+                if status == StatusCode::TOO_MANY_REQUESTS {
+                    last_error = IngestionError::Connection(format!(
+                        "[{ERROR_CODE_RATE_LIMIT}] rest snapshot rate-limited for market_id={market_id} with status {status}"
+                    ));
+                    if attempt < attempts {
+                        let fallback_delay_ms = exponential_backoff_with_jitter_ms(
+                            self.fetch_policy.retry_base_delay_ms,
+                            attempt,
+                            market_id,
+                        );
+                        let delay_ms = retry_after_ms.unwrap_or(fallback_delay_ms);
+                        if let Some(budget) = &self.request_budget {
+                            budget
+                                .apply_rate_limit_feedback(
+                                    "polymarket_book_snapshot",
+                                    market_id,
+                                    Duration::from_millis(delay_ms),
+                                )
+                                .await;
+                        }
+                        warn!(
+                            event_name = "polymarket_snapshot_fetch_retry",
+                            error_code = ERROR_CODE_RATE_LIMIT,
+                            market_id,
+                            status_code = status.as_u16(),
+                            retry_after_ms,
+                            attempt,
+                            max_attempts = attempts,
+                            retry_delay_ms = delay_ms,
+                            error = %last_error,
+                            "polymarket_snapshot_fetch_retry"
+                        );
+                        sleep(Duration::from_millis(delay_ms)).await;
+                        continue;
+                    }
+                    break;
+                }
+
+                last_error = IngestionError::Connection(format!(
+                    "[{ERROR_CODE_CONNECTIVITY}] rest snapshot failed for market_id={market_id} with status {status}"
+                ));
+                if status.is_server_error() && attempt < attempts {
+                    let fallback_delay_ms = exponential_backoff_with_jitter_ms(
+                        self.fetch_policy.retry_base_delay_ms,
+                        attempt,
+                        market_id,
+                    );
+                    let delay_ms = retry_after_ms.unwrap_or(fallback_delay_ms);
+                    warn!(
+                        event_name = "polymarket_snapshot_fetch_retry",
+                        error_code = ERROR_CODE_CONNECTIVITY,
+                        market_id,
+                        status_code = status.as_u16(),
+                        retry_after_ms,
+                        attempt,
+                        max_attempts = attempts,
+                        retry_delay_ms = delay_ms,
+                        error = %last_error,
+                        "polymarket_snapshot_fetch_retry"
+                    );
+                    sleep(Duration::from_millis(delay_ms)).await;
+                    continue;
+                }
+                break;
+            }
+
+            let body: Value = match response.json().await {
+                Ok(payload) => payload,
+                Err(err) => {
+                    last_error = IngestionError::Read(format!(
+                        "[{ERROR_CODE_READ}] invalid rest snapshot body for market_id={market_id}: {err}"
+                    ));
+                    if attempt < attempts {
+                        let delay_ms = exponential_backoff_with_jitter_ms(
+                            self.fetch_policy.retry_base_delay_ms,
+                            attempt,
+                            market_id,
+                        );
+                        warn!(
+                            event_name = "polymarket_snapshot_fetch_retry",
+                            error_code = ERROR_CODE_READ,
+                            market_id,
+                            attempt,
+                            max_attempts = attempts,
+                            retry_delay_ms = delay_ms,
+                            error = %last_error,
+                            "polymarket_snapshot_fetch_retry"
+                        );
+                        sleep(Duration::from_millis(delay_ms)).await;
+                        continue;
+                    }
+                    break;
+                }
+            };
+
+            let bids = sort_bids_desc(parse_levels(body.get("bids")));
+            let asks = sort_asks_asc(parse_levels(body.get("asks")));
+            let best_bid_level = best_bid(&bids);
+            let best_ask_level = best_ask(&asks);
+
+            let snapshot_market_id = body
+                .get("asset_id")
+                .and_then(Value::as_str)
+                .unwrap_or(market_id)
+                .to_string();
+
+            info!(market_id = market_id, "rest_snapshot_fetched");
+
+            return Ok(RawSnapshot {
+                market_id: snapshot_market_id,
+                ts_snapshot_ms: parse_timestamp_ms(body.get("timestamp")),
+                best_bid: best_bid_level.as_ref().map(|x| x.price),
+                best_ask: best_ask_level.as_ref().map(|x| x.price),
+                bid_size: best_bid_level.as_ref().map(|x| x.size),
+                ask_size: best_ask_level.as_ref().map(|x| x.size),
+                book_bids: bids,
+                book_asks: asks,
+            });
         }
 
-        let body: Value = response
-            .json()
-            .await
-            .map_err(|e| IngestionError::Read(format!("invalid rest snapshot body: {e}")))?;
-
-        let bids = sort_bids_desc(parse_levels(body.get("bids")));
-        let asks = sort_asks_asc(parse_levels(body.get("asks")));
-        let best_bid_level = best_bid(&bids);
-        let best_ask_level = best_ask(&asks);
-
-        let snapshot_market_id = body
-            .get("asset_id")
-            .and_then(Value::as_str)
-            .unwrap_or(market_id)
-            .to_string();
-
-        info!(market_id = market_id, "rest_snapshot_fetched");
-
-        Ok(RawSnapshot {
-            market_id: snapshot_market_id,
-            ts_snapshot_ms: parse_timestamp_ms(body.get("timestamp")),
-            best_bid: best_bid_level.as_ref().map(|x| x.price),
-            best_ask: best_ask_level.as_ref().map(|x| x.price),
-            bid_size: best_bid_level.as_ref().map(|x| x.size),
-            ask_size: best_ask_level.as_ref().map(|x| x.size),
-            book_bids: bids,
-            book_asks: asks,
-        })
+        Err(last_error)
     }
 }
 
@@ -903,8 +1493,16 @@ pub struct ResilientIngestion<S, C> {
     run_id: String,
     market_ids: Vec<String>,
     reconnect_backoff_ms: u64,
+    recovery_policy: RecoveryPolicy,
     recovery_counter: u64,
     pending_recovery: VecDeque<OrderedRawMessage>,
+}
+
+#[derive(Debug, Clone, Copy, Default)]
+struct SnapshotPhaseStats {
+    requested_markets: usize,
+    fetched_markets: usize,
+    failed_markets: usize,
 }
 
 impl<S, C> ResilientIngestion<S, C>
@@ -919,6 +1517,25 @@ where
         market_ids: Vec<String>,
         reconnect_backoff_ms: u64,
     ) -> Self {
+        Self::new_with_recovery_policy(
+            stream,
+            snapshot,
+            run_id,
+            market_ids,
+            reconnect_backoff_ms,
+            RecoveryPolicy::default(),
+        )
+    }
+
+    pub fn new_with_recovery_policy(
+        stream: S,
+        snapshot: C,
+        run_id: String,
+        market_ids: Vec<String>,
+        reconnect_backoff_ms: u64,
+        recovery_policy: RecoveryPolicy,
+    ) -> Self {
+        let recovery_policy = recovery_policy.sanitized();
         Self {
             stream,
             snapshot,
@@ -926,14 +1543,16 @@ where
             run_id,
             market_ids,
             reconnect_backoff_ms,
+            recovery_policy,
             recovery_counter: 0,
             pending_recovery: VecDeque::new(),
         }
     }
 
     pub async fn connect(&mut self) -> Result<(), IngestionError> {
-        self.stream.connect().await?;
-        self.enqueue_snapshots("rest-bootstrap", false).await;
+        self.connect_stream_with_timeout("bootstrap").await?;
+        self.enqueue_snapshots_with_timeout("rest-bootstrap", false)
+            .await?;
         Ok(())
     }
 
@@ -952,18 +1571,53 @@ where
                 Ok(None) => return Ok(None),
                 Err(err) => {
                     warn!(error = %err, "market stream error; reconnecting with fallback");
+                    let reconnect_started = StdInstant::now();
+                    let reconnect_deadline =
+                        Duration::from_millis(self.recovery_policy.reconnect_max_elapsed_ms);
+                    let mut reconnect_attempt = 0usize;
                     loop {
+                        if reconnect_started.elapsed() >= reconnect_deadline {
+                            warn!(
+                                event_name = "ingestion_reconnect_timeout_exceeded",
+                                reconnect_attempt,
+                                reconnect_elapsed_ms =
+                                    reconnect_started.elapsed().as_millis() as u64,
+                                reconnect_max_elapsed_ms =
+                                    self.recovery_policy.reconnect_max_elapsed_ms,
+                                "ingestion_reconnect_timeout_exceeded"
+                            );
+                            return Err(IngestionError::Connection(format!(
+                                "[{ERROR_CODE_RECOVERY_TIMEOUT}] reconnect exceeded {}ms without recovery",
+                                self.recovery_policy.reconnect_max_elapsed_ms,
+                            )));
+                        }
+
                         sleep(Duration::from_millis(self.reconnect_backoff_ms)).await;
-                        match self.stream.connect().await {
+                        reconnect_attempt = reconnect_attempt.saturating_add(1);
+                        match self.connect_stream_with_timeout("recovery").await {
                             Ok(()) => {
-                                self.enqueue_snapshots("rest-recovery", true).await;
+                                self.enqueue_snapshots_with_timeout("rest-recovery", true)
+                                    .await?;
+                                info!(
+                                    event_name = "ingestion_reconnect_succeeded",
+                                    reconnect_attempt,
+                                    reconnect_elapsed_ms =
+                                        reconnect_started.elapsed().as_millis() as u64,
+                                    reconnect_max_elapsed_ms =
+                                        self.recovery_policy.reconnect_max_elapsed_ms,
+                                    "ingestion_reconnect_succeeded"
+                                );
                                 break;
                             }
                             Err(connect_err) => {
                                 warn!(
+                                    event_name = "ingestion_reconnect_failed",
+                                    reconnect_attempt,
+                                    reconnect_elapsed_ms = reconnect_started.elapsed().as_millis() as u64,
+                                    reconnect_max_elapsed_ms = self.recovery_policy.reconnect_max_elapsed_ms,
                                     error = %connect_err,
                                     reconnect_backoff_ms = self.reconnect_backoff_ms,
-                                    "market stream reconnect failed; retrying"
+                                    "ingestion_reconnect_failed"
                                 );
                             }
                         }
@@ -981,10 +1635,78 @@ where
         self.stream.shutdown(deadline_ms).await
     }
 
-    async fn enqueue_snapshots(&mut self, event_prefix: &str, recovery_applied: bool) {
+    async fn connect_stream_with_timeout(&mut self, phase: &str) -> Result<(), IngestionError> {
+        let timeout_ms = self.recovery_policy.connect_timeout_ms;
+        match timeout(Duration::from_millis(timeout_ms), self.stream.connect()).await {
+            Ok(result) => result,
+            Err(_) => Err(IngestionError::Connection(format!(
+                "[{ERROR_CODE_RECOVERY_TIMEOUT}] stream connect timeout in phase={phase} after {timeout_ms}ms",
+            ))),
+        }
+    }
+
+    async fn enqueue_snapshots_with_timeout(
+        &mut self,
+        event_prefix: &str,
+        recovery_applied: bool,
+    ) -> Result<SnapshotPhaseStats, IngestionError> {
+        let phase = if recovery_applied {
+            "rest_recovery"
+        } else {
+            "rest_bootstrap"
+        };
+        let started = StdInstant::now();
+        let timeout_ms = self.recovery_policy.snapshot_phase_timeout_ms;
+
+        match timeout(
+            Duration::from_millis(timeout_ms),
+            self.enqueue_snapshots(event_prefix, recovery_applied),
+        )
+        .await
+        {
+            Ok(stats) => {
+                info!(
+                    event_name = "recovery_snapshot_phase_completed",
+                    phase,
+                    recovery_applied,
+                    requested_markets = stats.requested_markets,
+                    fetched_markets = stats.fetched_markets,
+                    failed_markets = stats.failed_markets,
+                    elapsed_ms = started.elapsed().as_millis() as u64,
+                    timeout_ms,
+                    "recovery_snapshot_phase_completed"
+                );
+                Ok(stats)
+            }
+            Err(_) => {
+                warn!(
+                    event_name = "recovery_snapshot_phase_timeout",
+                    phase,
+                    recovery_applied,
+                    requested_markets = self.market_ids.len(),
+                    queued_recovery_events = self.pending_recovery.len(),
+                    elapsed_ms = started.elapsed().as_millis() as u64,
+                    timeout_ms,
+                    "recovery_snapshot_phase_timeout"
+                );
+                Err(IngestionError::Connection(format!(
+                    "[{ERROR_CODE_RECOVERY_TIMEOUT}] snapshot phase timeout in phase={phase} after {timeout_ms}ms",
+                )))
+            }
+        }
+    }
+
+    async fn enqueue_snapshots(
+        &mut self,
+        event_prefix: &str,
+        recovery_applied: bool,
+    ) -> SnapshotPhaseStats {
+        let mut stats = SnapshotPhaseStats::default();
         for market_id in self.market_ids.clone() {
+            stats.requested_markets = stats.requested_markets.saturating_add(1);
             match self.snapshot.fetch_snapshot(&market_id).await {
                 Ok(snapshot) => {
+                    stats.fetched_markets = stats.fetched_markets.saturating_add(1);
                     self.recovery_counter += 1;
                     let snapshot_event = snapshot_to_market_event(
                         &self.run_id,
@@ -1008,10 +1730,13 @@ where
                     }
                 }
                 Err(fetch_err) => {
+                    stats.failed_markets = stats.failed_markets.saturating_add(1);
                     warn!(market_id = %market_id, error = %fetch_err, "rest snapshot fetch failed");
                 }
             }
         }
+
+        stats
     }
 }
 
@@ -1378,6 +2103,7 @@ mod tests {
     use super::*;
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
     use tokio::net::TcpListener;
+    use tokio::time::Instant;
 
     fn test_policy(timeout_ms: u64) -> TopOfBookFetchPolicy {
         TopOfBookFetchPolicy {
@@ -1387,20 +2113,56 @@ mod tests {
         }
     }
 
-    async fn spawn_single_response_server(status_line: &str, body: &str) -> String {
+    fn build_http_response(status_line: &str, headers: &[(&str, &str)], body: &str) -> String {
+        let mut header_lines = String::from("content-type: application/json\r\n");
+        for (name, value) in headers {
+            header_lines.push_str(&format!("{name}: {value}\r\n"));
+        }
+        format!(
+            "HTTP/1.1 {status_line}\r\n{header_lines}content-length: {}\r\nconnection: close\r\n\r\n{body}",
+            body.len()
+        )
+    }
+
+    async fn spawn_response_sequence_server(responses: Vec<String>) -> String {
         let listener = TcpListener::bind("127.0.0.1:0")
             .await
             .expect("bind test listener");
         let addr = listener.local_addr().expect("read test listener addr");
-        let response = format!(
-            "HTTP/1.1 {status_line}\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}",
-            body.len()
-        );
+
+        tokio::spawn(async move {
+            for response in responses {
+                if let Ok((mut socket, _)) = listener.accept().await {
+                    let mut req_buf = [0_u8; 1024];
+                    let _ = socket.read(&mut req_buf).await;
+                    let _ = socket.write_all(response.as_bytes()).await;
+                } else {
+                    break;
+                }
+            }
+        });
+
+        format!("http://{addr}")
+    }
+
+    async fn spawn_single_response_server(status_line: &str, body: &str) -> String {
+        let response = build_http_response(status_line, &[], body);
+        spawn_response_sequence_server(vec![response]).await
+    }
+
+    async fn spawn_delayed_response_server(response: String, delay_ms: u64) -> String {
+        let listener = TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind delayed response listener");
+        let addr = listener
+            .local_addr()
+            .expect("read delayed response listener addr");
 
         tokio::spawn(async move {
             if let Ok((mut socket, _)) = listener.accept().await {
                 let mut req_buf = [0_u8; 1024];
                 let _ = socket.read(&mut req_buf).await;
+                sleep(Duration::from_millis(delay_ms)).await;
                 let _ = socket.write_all(response.as_bytes()).await;
             }
         });
@@ -1454,6 +2216,7 @@ mod tests {
             &base_url,
             "token-1",
             test_policy(200),
+            None,
         )
         .await
         .expect("404 should map to None");
@@ -1469,6 +2232,7 @@ mod tests {
             &base_url,
             "token-1",
             test_policy(200),
+            None,
         )
         .await
         .expect_err("invalid json should fail");
@@ -1483,10 +2247,230 @@ mod tests {
             "http://127.0.0.1:1",
             "token-1",
             test_policy(50),
+            None,
         )
         .await
         .expect_err("unreachable host should fail");
         assert!(matches!(err, IngestionError::Connection(_)));
+    }
+
+    #[test]
+    fn parse_retry_after_ms_handles_delta_seconds() {
+        let retry_after = reqwest::header::HeaderValue::from_static("2");
+        assert_eq!(parse_retry_after_ms(Some(&retry_after)), Some(2_000));
+    }
+
+    #[tokio::test]
+    async fn fetch_top_of_book_uses_retry_after_for_rate_limit_retry() {
+        let payload = r#"{
+            "bids": [{"price": "0.45", "size": "10"}],
+            "asks": [{"price": "0.55", "size": "10"}]
+        }"#;
+        let responses = vec![
+            build_http_response("429 Too Many Requests", &[("retry-after", "0")], "{}"),
+            build_http_response("200 OK", &[], payload),
+        ];
+        let base_url = spawn_response_sequence_server(responses).await;
+        let client = Client::new();
+        let policy = TopOfBookFetchPolicy {
+            timeout_ms: 200,
+            max_attempts: 2,
+            retry_base_delay_ms: 0,
+        };
+
+        let started = Instant::now();
+        let result =
+            fetch_polymarket_top_of_book_with_policy(&client, &base_url, "token-1", policy, None)
+                .await
+                .expect("rate-limited request should retry and recover");
+        let elapsed = started.elapsed();
+        assert!(
+            elapsed >= Duration::from_millis(80),
+            "retry-after delay should dominate retry schedule"
+        );
+        let top = result.expect("top of book should be present after retry");
+        assert_eq!(top.best_bid, Decimal::new(45, 2));
+        assert_eq!(top.best_ask, Decimal::new(55, 2));
+    }
+
+    #[tokio::test]
+    async fn fetch_top_of_book_telemetry_tracks_retry_and_rate_limit() {
+        let payload = r#"{
+            "bids": [{"price": "0.45", "size": "10"}],
+            "asks": [{"price": "0.55", "size": "10"}]
+        }"#;
+        let responses = vec![
+            build_http_response("429 Too Many Requests", &[("retry-after", "0")], "{}"),
+            build_http_response("200 OK", &[], payload),
+        ];
+        let base_url = spawn_response_sequence_server(responses).await;
+        let client = Client::new();
+        let policy = TopOfBookFetchPolicy {
+            timeout_ms: 200,
+            max_attempts: 2,
+            retry_base_delay_ms: 0,
+        };
+
+        let outcome = fetch_polymarket_top_of_book_with_policy_and_telemetry(
+            &client, &base_url, "token-1", policy, None,
+        )
+        .await;
+        let top = outcome
+            .result
+            .expect("rate-limited request should retry and recover")
+            .expect("top of book should be present");
+
+        assert_eq!(top.best_bid, Decimal::new(45, 2));
+        assert_eq!(top.best_ask, Decimal::new(55, 2));
+        assert_eq!(outcome.telemetry.attempts, 2);
+        assert_eq!(outcome.telemetry.retry_attempts, 1);
+        assert_eq!(outcome.telemetry.rate_limit_attempts, 1);
+    }
+
+    #[tokio::test]
+    async fn fetch_top_of_book_telemetry_tracks_budget_wait() {
+        let payload = r#"{
+            "bids": [{"price": "0.45", "size": "10"}],
+            "asks": [{"price": "0.55", "size": "10"}]
+        }"#;
+        let base_url = spawn_single_response_server("200 OK", payload).await;
+        let client = Client::new();
+        let budget = RequestBudgetGovernor::new(RequestBudgetConfig {
+            permits_per_second: 1_000,
+            burst: 1,
+        });
+        budget.acquire("polymarket_book", "token-1").await;
+
+        let outcome = fetch_polymarket_top_of_book_with_policy_and_telemetry(
+            &client,
+            &base_url,
+            "token-1",
+            TopOfBookFetchPolicy {
+                timeout_ms: 200,
+                max_attempts: 1,
+                retry_base_delay_ms: 0,
+            },
+            Some(&budget),
+        )
+        .await;
+        let _ = outcome.result.expect("single request should succeed");
+
+        assert_eq!(outcome.telemetry.attempts, 1);
+        assert_eq!(outcome.telemetry.retry_attempts, 0);
+        assert!(
+            outcome.telemetry.budget_denied_attempts >= 1,
+            "request should wait when budget tokens are exhausted"
+        );
+        assert!(outcome.telemetry.budget_wait_ms_total > 0);
+    }
+
+    #[tokio::test]
+    async fn fetch_top_of_book_marks_rate_limit_error_code_after_retry_exhausted() {
+        let base_url = spawn_single_response_server("429 Too Many Requests", "{}").await;
+        let client = Client::new();
+        let policy = TopOfBookFetchPolicy {
+            timeout_ms: 200,
+            max_attempts: 1,
+            retry_base_delay_ms: 0,
+        };
+
+        let err =
+            fetch_polymarket_top_of_book_with_policy(&client, &base_url, "token-1", policy, None)
+                .await
+                .expect_err("single-attempt 429 should fail");
+        let IngestionError::Connection(message) = err else {
+            panic!("expected connection error");
+        };
+        assert!(message.contains(ERROR_CODE_RATE_LIMIT));
+    }
+
+    #[tokio::test]
+    async fn request_budget_rate_limit_feedback_adds_cooldown_wait() {
+        let budget = RequestBudgetGovernor::new(RequestBudgetConfig {
+            permits_per_second: 100,
+            burst: 1,
+        });
+        budget.acquire("book", "token-1").await;
+        budget
+            .apply_rate_limit_feedback("book", "token-1", Duration::from_millis(80))
+            .await;
+
+        let started = Instant::now();
+        budget.acquire("book", "token-1").await;
+        assert!(
+            started.elapsed() >= Duration::from_millis(60),
+            "acquire should observe cooldown after rate-limit feedback"
+        );
+    }
+
+    #[tokio::test]
+    async fn rest_snapshot_fetch_uses_retry_after_for_rate_limit_retry() {
+        let payload = r#"{
+            "asset_id": "token-1",
+            "timestamp": "1758545857499871000",
+            "bids": [{"price": "0.45", "size": "10"}],
+            "asks": [{"price": "0.55", "size": "12"}]
+        }"#;
+        let responses = vec![
+            build_http_response("429 Too Many Requests", &[("retry-after", "0")], "{}"),
+            build_http_response("200 OK", &[], payload),
+        ];
+        let base_url = spawn_response_sequence_server(responses).await;
+        let client = PolymarketRestSnapshotClient::new_with_request_budget_and_policy(
+            base_url,
+            None,
+            RestSnapshotFetchPolicy {
+                timeout_ms: 200,
+                max_attempts: 2,
+                retry_base_delay_ms: 0,
+            },
+        );
+
+        let started = Instant::now();
+        let snapshot = client
+            .fetch_snapshot("token-1")
+            .await
+            .expect("snapshot fetch should retry and recover");
+        assert!(
+            started.elapsed() >= Duration::from_millis(80),
+            "retry-after delay should dominate retry schedule"
+        );
+        assert_eq!(snapshot.market_id, "token-1");
+        assert_eq!(snapshot.best_bid, Some(Decimal::new(45, 2)));
+        assert_eq!(snapshot.best_ask, Some(Decimal::new(55, 2)));
+    }
+
+    #[tokio::test]
+    async fn rest_snapshot_fetch_marks_timeout_error_code() {
+        let payload = build_http_response(
+            "200 OK",
+            &[],
+            r#"{
+                "asset_id": "token-1",
+                "timestamp": "1758545857499871000",
+                "bids": [{"price": "0.45", "size": "10"}],
+                "asks": [{"price": "0.55", "size": "12"}]
+            }"#,
+        );
+        let base_url = spawn_delayed_response_server(payload, 200).await;
+        let client = PolymarketRestSnapshotClient::new_with_request_budget_and_policy(
+            base_url,
+            None,
+            RestSnapshotFetchPolicy {
+                timeout_ms: 20,
+                max_attempts: 1,
+                retry_base_delay_ms: 0,
+            },
+        );
+
+        let err = client
+            .fetch_snapshot("token-1")
+            .await
+            .expect_err("delayed response should timeout");
+        let IngestionError::Connection(message) = err else {
+            panic!("expected timeout to map to connection error");
+        };
+        assert!(message.contains(ERROR_CODE_RECOVERY_TIMEOUT));
     }
 
     #[test]
@@ -1601,6 +2585,53 @@ mod tests {
             .shutdown(100)
             .await
             .expect("shutdown should succeed");
+    }
+
+    struct AlwaysFailMarketStream;
+
+    #[async_trait]
+    impl MarketStream for AlwaysFailMarketStream {
+        async fn connect(&mut self) -> Result<(), IngestionError> {
+            Err(IngestionError::Connection(
+                "forced connect failure".to_string(),
+            ))
+        }
+
+        async fn next_message(&mut self) -> Result<Option<RawMarketMessage>, IngestionError> {
+            Err(IngestionError::Connection(
+                "forced stream failure".to_string(),
+            ))
+        }
+
+        async fn shutdown(&mut self, _deadline_ms: u64) -> Result<(), IngestionError> {
+            Ok(())
+        }
+    }
+
+    #[tokio::test]
+    async fn resilient_ingestion_reconnect_timeout_is_bounded() {
+        let recovery_policy = RecoveryPolicy {
+            connect_timeout_ms: 10,
+            snapshot_phase_timeout_ms: 10,
+            reconnect_max_elapsed_ms: 5,
+        };
+        let mut ingestion = ResilientIngestion::new_with_recovery_policy(
+            AlwaysFailMarketStream,
+            MockSnapshotClient,
+            "run-timeout".to_string(),
+            vec!["market-1".to_string()],
+            0,
+            recovery_policy,
+        );
+
+        let err = ingestion
+            .next_ordered()
+            .await
+            .expect_err("reconnect should fail with timeout bound");
+        let IngestionError::Connection(message) = err else {
+            panic!("expected connection error");
+        };
+        assert!(message.contains(ERROR_CODE_RECOVERY_TIMEOUT));
     }
 
     #[test]
