@@ -125,18 +125,21 @@
 - 由于 `auto` 模式一次仅允许一个自动主策略，`complement_arb_mid_v1` 与 `complement_arb_5m_v1` MUST 分别运行在独立 app 实例中。
 - 两实例的扫描预算（`/book` request budget）MUST 统一评估总量，避免并发叠加触发限流。
 
-## 9. Current Implementation Gap
-- 当前 app 已具备“周期扫描 + 压力自适应降频降并发”。
-- 当前 app 尚未内建“按 `T` 定点触发边界扫描”的显式调度器。
-- 当前 WS 读路径未配置显式“读空闲超时”探测器；要满足本节 SLO，SHOULD 增加 ping/pong + idle timeout 机制。
-- 在边界调度内建前，boundary scan SHOULD 通过外置调度器或后续 backlog item 实现。
+## 9. Current Implementation Status
+- 当前 app 已内建短周期扫描调度器：`baseline + boundary 5-shot + T+30s failure fallback`。
+- 当前 app 已在 short-cycle 策略启用分档 scanner 参数（baseline interval、`/book` timeout、retry budget）。
+- 当前 app 已在 short-cycle 策略启用分档 reconnect profile（connect/snapshot timeout、max recovery elapsed、exponential backoff cap）。
+- 当前 WS 读路径已接入 `stream idle-timeout` 探测，超过阈值会触发 reconnect + snapshot recovery 路径，避免静默卡住。
 
 ## 10. Observability Checklist
 执行本策略时 SHOULD 持续观测：
+- `scan_cadence_contract_applied`
+- `candidate_scan_triggered`
 - `candidate_scan_cycle_completed`
 - `candidate_scan_pressure_changed`
 - `candidate_pool_scan_failed`
 - `rate_limit_ratio` / `retry_amplification` / `budget_denied`
+- `ingestion_stream_idle_timeout`
 - `ingestion_reconnect_failed`
 - `ingestion_reconnect_succeeded`
 - `ingestion_reconnect_timeout_exceeded`

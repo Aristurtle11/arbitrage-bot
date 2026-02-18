@@ -63,9 +63,11 @@ MVP 以结构化日志为核心，指标为最小集合。
 - `candidate_pool_switch_triggered`
 - `candidate_pool_switch_applied`
 - `candidate_pool_scan_failed`
+- `candidate_scan_triggered`
 - `candidate_scan_cycle_completed`
 - `candidate_scan_book_fetch_failed`
 - `candidate_scan_pressure_changed`
+- `scan_cadence_contract_applied`
 
 当启用 `closeout_prob_v1` 时，SHOULD 额外输出以下持仓监控事件：
 - `closeout_monitor_exit_signal_emitted`
@@ -112,6 +114,7 @@ MVP 以结构化日志为核心，指标为最小集合。
 - `ingestion_reconnect_failed`
 - `ingestion_reconnect_succeeded`
 - `ingestion_reconnect_timeout_exceeded`
+- `ingestion_stream_idle_timeout`
 - `recovery_snapshot_phase_completed`
 - `recovery_snapshot_phase_timeout`
 
@@ -123,6 +126,7 @@ MVP 以结构化日志为核心，指标为最小集合。
 
 上述重试事件 MUST 包含机器可聚合字段：`error_code`、`attempt`、`max_attempts`、`retry_delay_ms`；若存在 HTTP 响应则附带 `status_code` 与 `retry_after_ms`。
 scanner 压力治理事件（`candidate_scan_cycle_completed`、`candidate_scan_book_fetch_failed`、`candidate_scan_pressure_changed`）MUST 包含可回放字段：`scanned_markets`、`candidate_count`、`unique_token_fetches`、`reused_token_lookups`、`rate_limit_failures`、`timeout_failures`、`effective_scan_max_workers`；`candidate_scan_pressure_changed` 还 MUST 包含 `pressure_level` 与 `effective_scan_interval_ms`。
+`candidate_scan_triggered` SHOULD 包含：`trigger`（`baseline|boundary|boundary_failure_fallback`）、`boundary_ts_ms`、`boundary_offset_ms`、`effective_scan_interval_ms`、`effective_scan_max_workers`。
 `candidate_scan_cycle_completed` 还 MUST 包含请求健康字段：`request_attempts_total`、`retry_attempts_total`、`retry_amplification`、`rate_limit_attempts_total`、`rate_limit_ratio`、`budget_denied_total`、`budget_denied_ratio`、`budget_wait_ms_total`、`scan_cycle_latency_ms`。
 monitor 周期事件（`closeout_monitor_cycle_completed`、`complement_monitor_cycle_completed`）SHOULD 包含：`due_positions`、`scheduled_positions`、`processed_positions`、`monitor_loop_latency_ms`、`fetch_failures`、`rate_limit_failures`、`timeout_failures`、`request_attempts_total`、`retry_attempts_total`、`retry_amplification`、`rate_limit_ratio`、`budget_denied_total`、`budget_denied_ratio`。
 

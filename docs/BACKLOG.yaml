@@ -93,11 +93,12 @@ process_stages:
     name: Rate-Limit and Latency Hardening Priority Lane
     status: done
     objective: 以请求预算确定性和低延迟执行为目标，优先收敛 Polymarket/Gamma 限流风险与延迟放大风险。
-    items: [AB-042, AB-043, AB-044, AB-045, AB-046, AB-047]
+    items: [AB-042, AB-043, AB-044, AB-045, AB-046, AB-047, AB-048]
     stage_exit_criteria:
       - `docs/RATE_LIMIT_LATENCY_PRIORITY_PLAN.md` 中 `L-001` 到 `L-004` 全部完成
       - `/book` 与 Gamma 请求具备统一预算治理，且无持续 429 重试风暴
       - monitor/scanner/recovery 关键循环延迟具备可观测与回归门禁
+      - 短周期扫描节奏（baseline + boundary + fallback）与 WS idle timeout 检测已内建并具备回归测试
 
   - id: PS-5A
     name: Post-Paper Strategy Hardening
@@ -1034,3 +1035,22 @@ items:
     dod:
       - cargo test --all
       - docs/OBSERVABILITY_SPEC.md and docs/TEST_STRATEGY.md updated
+
+  - id: AB-048
+    title: Implement short-cycle scan cadence scheduler and ws idle-timeout guard
+    priority: P0
+    status: done
+    type: reliability
+    dependencies: [AB-047]
+    scope:
+      - 在 auto short-cycle 模式下固化 baseline cadence（`5m=120s`, `mid=10m`）并内建 boundary 5-shot + `T+30s` 失败补扫
+      - scanner `/book` 与 complement monitor `/book` 按策略分档收紧 timeout/retry/min-refresh
+      - 为 WS 读路径加入 idle-timeout 探测并接入 reconnect，recovery backoff 支持指数增长到 cap
+    acceptance_criteria:
+      - `complement_arb_mid_v1` 与 `complement_arb_5m_v1` 在 auto 模式下按文档 cadence 契约触发扫描（baseline + boundary + fallback）
+      - 短周期策略下 stream idle timeout 可触发 reconnect 路径并恢复 snapshot，不出现静默卡住
+      - reconnect profile 支持按策略分档（connect/snapshot/reconnect/backoff/idle-timeout）并可在日志中追踪
+    dod:
+      - cargo test -p app
+      - cargo test -p adapters-market
+      - docs/SCAN_CADENCE_POLICY.md and docs/OBSERVABILITY_SPEC.md updated

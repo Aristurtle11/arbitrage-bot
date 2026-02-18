@@ -132,6 +132,13 @@ data_integrity_alert_consecutive = 3
 - `--complement-exit-target-sum` -> `scan.complement_exit_target_sum`
 - `--complement-exit-max-hold-ms` -> `scan.complement_exit_max_hold_ms`
 
+短周期策略契约（`market.select_mode=auto` 且主策略为 `complement_arb_mid_v1`/`complement_arb_5m_v1`）：
+- runtime MUST 强制应用 cadence baseline：`mid=600000ms`、`5m=120000ms`（覆盖用户传入 `--scan-interval-ms`）。
+- runtime MUST 强制应用 scanner `/book` timeout：`mid=1000ms`、`5m=600ms`（覆盖用户传入 `--scan-request-timeout-ms`）。
+- runtime MUST 派生 reconnect profile（connect/snapshot/reconnect/backoff/idle-timeout）：
+  - `mid`: `2000/3000/6000ms`, backoff `200->...->1000ms`, idle-timeout `1200ms`
+  - `5m`: `1200/1500/3000ms`, backoff `100->...->800ms`, idle-timeout `400ms`
+
 ## 5. Validation Rules
 - V1: `runtime.mode` 在 MVP MUST 等于 `paper`。
 - V2: `runtime.run_mode` MUST 在 `low-latency|debug-replay` 中。
@@ -167,6 +174,7 @@ data_integrity_alert_consecutive = 3
 - V32: `scan.book_request_budget_rps > 0`，并作为 scanner + monitor + recovery 共享预算上限。
 - V33: `scan.book_request_budget_burst > 0`，用于控制共享预算突发容量。
 - V34: `scan.adaptive_max_interval_ms >= scan.interval_ms`，避免自适应上限低于基础扫描周期。
+- V35: 当 `market.select_mode=auto` 且主策略为 `complement_arb_mid_v1`/`complement_arb_5m_v1` 时，runtime MUST 执行短周期契约覆盖（baseline cadence + scanner timeout + reconnect/idle profile），以保证 `SCAN_CADENCE_POLICY` 一致性。
 
 ## 6. Secret Policy
 - MVP SHOULD 不引入真实交易密钥。

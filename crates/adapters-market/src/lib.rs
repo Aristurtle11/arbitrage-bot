@@ -37,6 +37,8 @@ const DEFAULT_REST_SNAPSHOT_FETCH_RETRY_BASE_DELAY_MS: u64 = 200;
 const DEFAULT_RECOVERY_CONNECT_TIMEOUT_MS: u64 = 6_000;
 const DEFAULT_RECOVERY_SNAPSHOT_PHASE_TIMEOUT_MS: u64 = 12_000;
 const DEFAULT_RECOVERY_RECONNECT_MAX_ELAPSED_MS: u64 = 30_000;
+const DEFAULT_RECOVERY_RECONNECT_BACKOFF_CAP_MS: u64 = 0;
+const DEFAULT_RECOVERY_STREAM_IDLE_TIMEOUT_MS: u64 = 0;
 const REQUEST_BUDGET_RATE_LIMIT_MAX_COOLDOWN_MS: u64 = 10_000;
 const DEFAULT_DEDUP_CACHE_CAPACITY: usize = 100_000;
 const ERROR_CODE_CONNECTIVITY: &str = "CONNECTIVITY_ERROR";
@@ -318,6 +320,8 @@ pub struct RecoveryPolicy {
     pub connect_timeout_ms: u64,
     pub snapshot_phase_timeout_ms: u64,
     pub reconnect_max_elapsed_ms: u64,
+    pub reconnect_backoff_cap_ms: u64,
+    pub stream_idle_timeout_ms: u64,
 }
 
 impl RecoveryPolicy {
@@ -326,6 +330,8 @@ impl RecoveryPolicy {
             connect_timeout_ms: self.connect_timeout_ms.max(1),
             snapshot_phase_timeout_ms: self.snapshot_phase_timeout_ms.max(1),
             reconnect_max_elapsed_ms: self.reconnect_max_elapsed_ms.max(1),
+            reconnect_backoff_cap_ms: self.reconnect_backoff_cap_ms,
+            stream_idle_timeout_ms: self.stream_idle_timeout_ms,
         }
     }
 }
@@ -336,6 +342,8 @@ impl Default for RecoveryPolicy {
             connect_timeout_ms: DEFAULT_RECOVERY_CONNECT_TIMEOUT_MS,
             snapshot_phase_timeout_ms: DEFAULT_RECOVERY_SNAPSHOT_PHASE_TIMEOUT_MS,
             reconnect_max_elapsed_ms: DEFAULT_RECOVERY_RECONNECT_MAX_ELAPSED_MS,
+            reconnect_backoff_cap_ms: DEFAULT_RECOVERY_RECONNECT_BACKOFF_CAP_MS,
+            stream_idle_timeout_ms: DEFAULT_RECOVERY_STREAM_IDLE_TIMEOUT_MS,
         }
     }
 }
@@ -1562,7 +1570,32 @@ where
         }
 
         loop {
-            match self.stream.next_message().await {
+            let next_message_result = if self.recovery_policy.stream_idle_timeout_ms > 0 {
+                match timeout(
+                    Duration::from_millis(self.recovery_policy.stream_idle_timeout_ms),
+                    self.stream.next_message(),
+                )
+                .await
+                {
+                    Ok(result) => result,
+                    Err(_) => {
+                        warn!(
+                            event_name = "ingestion_stream_idle_timeout",
+                            stream_idle_timeout_ms = self.recovery_policy.stream_idle_timeout_ms,
+                            market_count = self.market_ids.len(),
+                            "ingestion_stream_idle_timeout"
+                        );
+                        Err(IngestionError::Connection(format!(
+                            "[{ERROR_CODE_CONNECTIVITY}] stream idle timeout after {}ms",
+                            self.recovery_policy.stream_idle_timeout_ms
+                        )))
+                    }
+                }
+            } else {
+                self.stream.next_message().await
+            };
+
+            match next_message_result {
                 Ok(Some(msg)) => {
                     if let Some(ordered) = self.merge.accept(msg) {
                         return Ok(Some(ordered));
@@ -1575,6 +1608,15 @@ where
                     let reconnect_deadline =
                         Duration::from_millis(self.recovery_policy.reconnect_max_elapsed_ms);
                     let mut reconnect_attempt = 0usize;
+                    let reconnect_backoff_cap_ms =
+                        if self.recovery_policy.reconnect_backoff_cap_ms == 0 {
+                            self.reconnect_backoff_ms
+                        } else {
+                            self.recovery_policy
+                                .reconnect_backoff_cap_ms
+                                .max(self.reconnect_backoff_ms)
+                        };
+                    let mut reconnect_backoff_ms = self.reconnect_backoff_ms;
                     loop {
                         if reconnect_started.elapsed() >= reconnect_deadline {
                             warn!(
@@ -1592,7 +1634,7 @@ where
                             )));
                         }
 
-                        sleep(Duration::from_millis(self.reconnect_backoff_ms)).await;
+                        sleep(Duration::from_millis(reconnect_backoff_ms)).await;
                         reconnect_attempt = reconnect_attempt.saturating_add(1);
                         match self.connect_stream_with_timeout("recovery").await {
                             Ok(()) => {
@@ -1616,9 +1658,13 @@ where
                                     reconnect_elapsed_ms = reconnect_started.elapsed().as_millis() as u64,
                                     reconnect_max_elapsed_ms = self.recovery_policy.reconnect_max_elapsed_ms,
                                     error = %connect_err,
-                                    reconnect_backoff_ms = self.reconnect_backoff_ms,
+                                    reconnect_backoff_ms,
+                                    reconnect_backoff_cap_ms,
                                     "ingestion_reconnect_failed"
                                 );
+                                reconnect_backoff_ms = reconnect_backoff_ms
+                                    .saturating_mul(2)
+                                    .min(reconnect_backoff_cap_ms);
                             }
                         }
                     }
@@ -2608,12 +2654,59 @@ mod tests {
         }
     }
 
+    struct SlowIdleMarketStream;
+
+    #[async_trait]
+    impl MarketStream for SlowIdleMarketStream {
+        async fn connect(&mut self) -> Result<(), IngestionError> {
+            Ok(())
+        }
+
+        async fn next_message(&mut self) -> Result<Option<RawMarketMessage>, IngestionError> {
+            sleep(Duration::from_millis(20)).await;
+            Ok(None)
+        }
+
+        async fn shutdown(&mut self, _deadline_ms: u64) -> Result<(), IngestionError> {
+            Ok(())
+        }
+    }
+
+    #[tokio::test]
+    async fn resilient_ingestion_idle_timeout_emits_recovery_snapshot() {
+        let recovery_policy = RecoveryPolicy {
+            connect_timeout_ms: 20,
+            snapshot_phase_timeout_ms: 50,
+            reconnect_max_elapsed_ms: 200,
+            reconnect_backoff_cap_ms: 1,
+            stream_idle_timeout_ms: 5,
+        };
+        let mut ingestion = ResilientIngestion::new_with_recovery_policy(
+            SlowIdleMarketStream,
+            MockSnapshotClient,
+            "run-idle-timeout".to_string(),
+            vec!["market-1".to_string()],
+            1,
+            recovery_policy,
+        );
+
+        let next = ingestion
+            .next_ordered()
+            .await
+            .expect("idle timeout should trigger reconnect recovery")
+            .expect("recovery snapshot message should be produced");
+        assert!(matches!(next.source, DataSource::Rest));
+        assert!(next.recovery_applied);
+    }
+
     #[tokio::test]
     async fn resilient_ingestion_reconnect_timeout_is_bounded() {
         let recovery_policy = RecoveryPolicy {
             connect_timeout_ms: 10,
             snapshot_phase_timeout_ms: 10,
             reconnect_max_elapsed_ms: 5,
+            reconnect_backoff_cap_ms: 1,
+            stream_idle_timeout_ms: 0,
         };
         let mut ingestion = ResilientIngestion::new_with_recovery_policy(
             AlwaysFailMarketStream,

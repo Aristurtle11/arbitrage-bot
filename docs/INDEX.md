@@ -20,7 +20,8 @@
 - 当前 `PS-5C` 第四项 `AB-045` 已完成：auto scanner 已收紧默认并发/分页参数（closeout + short-cycle）、新增基于失败压力的自适应降频降并发（`candidate_scan_pressure_changed`），并在单扫描周期内对重复 token `/book` 拉取做去重缓存以降低请求放大。
 - 当前 `PS-5C` 第五项 `AB-046` 已完成：REST snapshot/recovery 已补齐超时边界与错误分级（含 `RECOVERY_TIMEOUT`），reconnect 与 snapshot phase 均输出阶段延迟事件；startup/切盘连接路径已统一纳入连接超时门控并记录成功率/延迟。
 - 当前 `PS-5C` 第六项 `AB-047` 已完成：`/book` 拉取与 scanner/monitor 周期已补齐请求健康观测字段（`retry_amplification`、`rate_limit_ratio`、`budget_denied`、`scan/monitor loop latency`），并新增外置限流延迟报告脚本 `scripts/report-rate-limit-latency.sh` 支持 run-to-run 对比。
-- 当前限流与延迟治理优先通道（`PS-5C`）已完成：`L-001..L-006` / `AB-042..AB-047` 全部收敛。
+- 当前 `PS-5C` 第七项 `AB-048` 已完成：short-cycle scanner 已内建 `baseline + boundary 5-shot + T+30s fallback` 调度，WS 读路径已补齐 `idle-timeout` 探测并接入分档 reconnect profile（connect/snapshot/reconnect/backoff cap）。
+- 当前限流与延迟治理优先通道（`PS-5C`）已完成：`L-001..L-006` / `AB-042..AB-048` 全部收敛。
 - 当前套利实施基线（`PS-5`）已具备继续验证条件，但后续增量 MUST 先通过 `PS-5C` Must 项收敛（`PS-5B` 已完成）。
 - 当前已落地数据正确性闸门基线（`AB-013`）：normalizer 语义校验 + `data_integrity_error` 分类日志 + replay 确定性测试 + 抽样对照流程。
 - 当前已收紧时间语义约束：`ts_event_ms` 必须来自上游 timestamp，缺失/非法将按 `invalid_ts_event_ms` 拒绝并丢弃消息。
@@ -29,7 +30,7 @@
 - 当前已落地策略 v1（`AB-015`）：`book_edge_v1` 基于盘口 bid/ask/size 生成可执行机会字段（entry/target/edge_after_fee/suggested_size/ttl），并兼容 `placeholder_v1` 别名。
 - 当前已落地套利策略基线（`AB-020`）：`complement_arb_v1` 基于成对市场的 implied cost（YES ask + NO ask + fee）识别互补套利机会并输出可回放机会字段。
 - 当前已补充互补套利分档策略：`complement_arb_mid_v1`（`15m|hourly`）与 `complement_arb_5m_v1`（`5m`）在 auto 模式下按未来 1 小时窗口分开选盘，避免把超短与中短周期同档处理。
-- 当前已固化短周期扫描节奏策略：`15m|hourly` 采用 `10m baseline + boundary 5-shot`，`5m` 采用 `120s baseline + boundary 5-shot`；并补充第 3/4/5 请求路径（scanner/monitor/snapshot-recovery）收紧时延预算与按策略分档的断线检测/重连 SLO，详见 `SCAN_CADENCE_POLICY.md`。
+- 当前已固化并落地短周期扫描节奏策略：`15m|hourly` 采用 `10m baseline + boundary 5-shot`，`5m` 采用 `120s baseline + boundary 5-shot`，边界窗口全失败触发 `T+30s` 补扫；并补充第 3/4/5 请求路径（scanner/monitor/snapshot-recovery）收紧时延预算与按策略分档的断线检测/重连 SLO，详见 `SCAN_CADENCE_POLICY.md`。
 - 当前已落地尾盘高胜率策略基线（`AB-025`）：`closeout_prob_v1` 在 `time_to_end<=2h`、`0.8 < dominant leg implied probability < 0.98`、且 `p_est=1` 扣费后正边际时发出单腿机会信号，并在概率 `>=0.99` 时发出提前止盈卖出信号。
 - 当前已落地 closeout 自动选盘集成（`AB-026`）：`--market-select-mode auto` 在 `closeout_prob_v1` 下可按 2h closeout 窗口与 dominant 概率筛选候选并自动切换 active pair；扫描通道支持分页覆盖 2h 窗口并对 `/book` 请求执行重试退避。
 - 当前已补充 closeout 闭盘防护：active market 运行时上下文新增 `active_market_end_ts_ms`；raw 链路会在 normalizer 前丢弃闭盘 market 消息（低噪 `closed_market_raw_dropped`），并在 polymarket 模式尝试热切换 WS 订阅移除闭盘 token（`closed_market_unsubscribe_applied`）；风控新增 `RISK_MARKET_CLOSED` 拒绝闭盘买单，避免“发现机会但已不可交易”。
@@ -69,7 +70,7 @@
 | [DOMAIN_MODEL.md](DOMAIN_MODEL.md) | 领域模型规范 | 统一核心实体、字段语义、时间与精度约束 |
 | [INTERFACE_SPEC.md](INTERFACE_SPEC.md) | 接口契约 | 约束 trait 语义、超时、幂等与版本演进 |
 | [CONFIG_SPEC.md](CONFIG_SPEC.md) | 配置规范 | 定义配置结构、覆盖优先级、校验与密钥策略 |
-| [SCAN_CADENCE_POLICY.md](SCAN_CADENCE_POLICY.md) | 扫描节奏策略 | 固化短周期（`5m/15m/hourly`）baseline + boundary 扫描契约、第 3/4/5 请求路径时延预算、断线检测/恢复 SLO 与双实例运行约束 |
+| [SCAN_CADENCE_POLICY.md](SCAN_CADENCE_POLICY.md) | 扫描节奏策略 | 固化并落地短周期（`5m/15m/hourly`）baseline + boundary + fallback 调度契约、第 3/4/5 请求路径时延预算、断线检测/恢复 SLO 与双实例运行约束 |
 | [ERROR_POLICY.md](ERROR_POLICY.md) | 错误治理 | 定义错误分级、重试、熔断与 fail-safe |
 | [OBSERVABILITY_SPEC.md](OBSERVABILITY_SPEC.md) | 可观测性规范 | 统一日志字段、事件名、指标与回放约束 |
 | [TEST_STRATEGY.md](TEST_STRATEGY.md) | 测试策略 | 定义测试分层、门禁与 MVP 回归要求 |

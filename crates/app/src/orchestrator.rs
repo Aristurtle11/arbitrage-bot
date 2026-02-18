@@ -9,10 +9,11 @@ use crate::risk_guard::{
 };
 use crate::runtime_health::{DataIntegrityAlertPolicy, RunStats, RuntimeHealth};
 use adapters_market::{
+    fetch_polymarket_top_of_book_with_policy_and_telemetry,
     fetch_polymarket_top_of_book_with_telemetry, MockMarketStream, MockSnapshotClient,
-    PolymarketRestSnapshotClient, PolymarketWsMarketStream, RequestBudgetConfig,
+    PolymarketRestSnapshotClient, PolymarketWsMarketStream, RecoveryPolicy, RequestBudgetConfig,
     RequestBudgetGovernor, ResilientIngestion, SimpleEventNormalizer, TopOfBook,
-    TopOfBookFetchTelemetry,
+    TopOfBookFetchPolicy, TopOfBookFetchTelemetry,
 };
 use adapters_storage::JsonlEventStore;
 use anyhow::{anyhow, Result};
@@ -73,15 +74,25 @@ const DEFAULT_SCAN_REQUEST_TIMEOUT_MS: u64 = 3_000;
 const DEFAULT_BOOK_REQUEST_BUDGET_RPS: usize = 40;
 const DEFAULT_BOOK_REQUEST_BUDGET_BURST: usize = 40;
 const SHORT_CYCLE_WINDOW_MS: i64 = 60 * 60 * 1_000;
+const SHORT_CYCLE_5M_BASELINE_INTERVAL_MS: u64 = 120_000;
+const SHORT_CYCLE_MID_BASELINE_INTERVAL_MS: u64 = 600_000;
 const CLOSEOUT_WINDOW_MS: i64 = 2 * 60 * 60 * 1_000;
 const CLOSEOUT_SCAN_MAX_PAGES: usize = 8;
 const CLOSEOUT_SCAN_WORKER_CAP: usize = 4;
 const SHORT_CYCLE_SCAN_WORKER_CAP: usize = 4;
+const SHORT_CYCLE_BOUNDARY_OFFSETS_MS: [i64; 5] = [-90_000, -45_000, -10_000, 5_000, 15_000];
+const SHORT_CYCLE_BOUNDARY_FAILURE_FALLBACK_OFFSET_MS: i64 = 30_000;
+const FIVE_MINUTE_BOUNDARY_PERIOD_MS: i64 = 5 * 60 * 1_000;
+const FIFTEEN_MINUTE_BOUNDARY_PERIOD_MS: i64 = 15 * 60 * 1_000;
 const SCAN_ADAPTIVE_MAX_PRESSURE_LEVEL: u8 = 3;
 const GAMMA_FETCH_MAX_ATTEMPTS: usize = 3;
 const GAMMA_FETCH_RETRY_BASE_DELAY_MS: u64 = 250;
 const GAMMA_FETCH_RETRY_MAX_DELAY_MS: u64 = 4_000;
 const GAMMA_FETCH_RETRY_JITTER_MS: u64 = 250;
+const SHORT_CYCLE_5M_SCAN_TIMEOUT_MS: u64 = 600;
+const SHORT_CYCLE_MID_SCAN_TIMEOUT_MS: u64 = 1_000;
+const SHORT_CYCLE_5M_SCAN_MAX_ATTEMPTS: usize = 2;
+const SHORT_CYCLE_MID_SCAN_MAX_ATTEMPTS: usize = 3;
 const CLOSEOUT_MONITOR_MIN_REFRESH_INTERVAL_MS: u64 = 1_000;
 const CLOSEOUT_MONITOR_SCHEDULER_TICK_MS: u64 = 200;
 const CLOSEOUT_MONITOR_MAX_WORKERS: usize = 8;
@@ -92,6 +103,12 @@ const COMPLEMENT_MONITOR_SCHEDULER_TICK_MS: u64 = 200;
 const COMPLEMENT_MONITOR_MAX_WORKERS: usize = 8;
 const COMPLEMENT_MONITOR_COMMAND_BUFFER: usize = 128;
 const COMPLEMENT_MONITOR_OPPORTUNITY_BUFFER: usize = 64;
+const SHORT_CYCLE_5M_MONITOR_MIN_REFRESH_INTERVAL_MS: u64 = 300;
+const SHORT_CYCLE_MID_MONITOR_MIN_REFRESH_INTERVAL_MS: u64 = 700;
+const SHORT_CYCLE_5M_MONITOR_TIMEOUT_MS: u64 = 500;
+const SHORT_CYCLE_MID_MONITOR_TIMEOUT_MS: u64 = 1_000;
+const SHORT_CYCLE_5M_MONITOR_MAX_ATTEMPTS: usize = 2;
+const SHORT_CYCLE_MID_MONITOR_MAX_ATTEMPTS: usize = 2;
 const DEFAULT_COMPLEMENT_EXIT_TARGET_SUM: &str = "1.0";
 const DEFAULT_COMPLEMENT_EXIT_MAX_HOLD_MS: u64 = 60 * 60 * 1_000;
 const DEFAULT_BACKGROUND_TASK_RESTART_BASE_DELAY_MS: u64 = 500;
@@ -105,6 +122,19 @@ const COMPLEMENT_REPAIR_CODE_FROZEN_PAIR: &str = "COMPLEMENT_REPAIR_FROZEN_PAIR"
 const ERROR_CODE_CONNECTIVITY: &str = "CONNECTIVITY_ERROR";
 const ERROR_CODE_RATE_LIMIT: &str = "RATE_LIMIT_ERROR";
 const ERROR_CODE_READ: &str = "READ_ERROR";
+
+const SHORT_CYCLE_5M_RECOVERY_CONNECT_TIMEOUT_MS: u64 = 1_200;
+const SHORT_CYCLE_5M_RECOVERY_SNAPSHOT_TIMEOUT_MS: u64 = 1_500;
+const SHORT_CYCLE_5M_RECOVERY_MAX_ELAPSED_MS: u64 = 3_000;
+const SHORT_CYCLE_5M_RECONNECT_BACKOFF_BASE_MS: u64 = 100;
+const SHORT_CYCLE_5M_RECONNECT_BACKOFF_CAP_MS: u64 = 800;
+const SHORT_CYCLE_5M_STREAM_IDLE_TIMEOUT_MS: u64 = 400;
+const SHORT_CYCLE_MID_RECOVERY_CONNECT_TIMEOUT_MS: u64 = 2_000;
+const SHORT_CYCLE_MID_RECOVERY_SNAPSHOT_TIMEOUT_MS: u64 = 3_000;
+const SHORT_CYCLE_MID_RECOVERY_MAX_ELAPSED_MS: u64 = 6_000;
+const SHORT_CYCLE_MID_RECONNECT_BACKOFF_BASE_MS: u64 = 200;
+const SHORT_CYCLE_MID_RECONNECT_BACKOFF_CAP_MS: u64 = 1_000;
+const SHORT_CYCLE_MID_STREAM_IDLE_TIMEOUT_MS: u64 = 1_200;
 
 #[derive(Debug, Clone)]
 enum MarketSource {
@@ -413,6 +443,61 @@ struct ScanCadenceProfile {
     effective_interval_ms: u64,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ScanTriggerKind {
+    Baseline,
+    Boundary,
+    BoundaryFailureFallback,
+}
+
+impl ScanTriggerKind {
+    fn as_str(self) -> &'static str {
+        match self {
+            Self::Baseline => "baseline",
+            Self::Boundary => "boundary",
+            Self::BoundaryFailureFallback => "boundary_failure_fallback",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy)]
+struct BoundaryScanPlan {
+    period_ms: i64,
+    offsets_ms: [i64; 5],
+    failure_fallback_offset_ms: i64,
+}
+
+#[derive(Debug, Clone, Copy)]
+struct BoundaryScanState {
+    plan: BoundaryScanPlan,
+    boundary_ts_ms: i64,
+    next_offset_idx: usize,
+    shot_attempts: usize,
+    shot_failures: usize,
+    fallback_due_ts_ms: Option<i64>,
+}
+
+#[derive(Debug, Clone, Copy)]
+struct ScanTrigger {
+    kind: ScanTriggerKind,
+    boundary_ts_ms: Option<i64>,
+    offset_ms: Option<i64>,
+}
+
+#[derive(Debug, Clone, Copy)]
+struct ComplementMonitorSettings {
+    scheduler_tick_ms: u64,
+    min_refresh_interval_ms: u64,
+    max_workers: usize,
+    fetch_policy: TopOfBookFetchPolicy,
+}
+
+#[derive(Debug, Clone, Copy)]
+struct IngestionRecoveryProfile {
+    reconnect_backoff_ms: u64,
+    recovery_policy: RecoveryPolicy,
+}
+
 #[derive(Debug, Clone)]
 struct AdaptiveScanState {
     mode: AutoScanMode,
@@ -600,6 +685,165 @@ fn scan_effective_interval_ms(
         .max(1)
         .saturating_mul(multiplier)
         .min(max_interval_ms.max(base_interval_ms))
+}
+
+fn short_cycle_boundary_scan_plan(mode: AutoScanMode) -> Option<BoundaryScanPlan> {
+    match mode {
+        AutoScanMode::ComplementArbMid => Some(BoundaryScanPlan {
+            period_ms: FIFTEEN_MINUTE_BOUNDARY_PERIOD_MS,
+            offsets_ms: SHORT_CYCLE_BOUNDARY_OFFSETS_MS,
+            failure_fallback_offset_ms: SHORT_CYCLE_BOUNDARY_FAILURE_FALLBACK_OFFSET_MS,
+        }),
+        AutoScanMode::ComplementArb5m => Some(BoundaryScanPlan {
+            period_ms: FIVE_MINUTE_BOUNDARY_PERIOD_MS,
+            offsets_ms: SHORT_CYCLE_BOUNDARY_OFFSETS_MS,
+            failure_fallback_offset_ms: SHORT_CYCLE_BOUNDARY_FAILURE_FALLBACK_OFFSET_MS,
+        }),
+        _ => None,
+    }
+}
+
+fn first_pending_boundary_offset_idx(
+    plan: BoundaryScanPlan,
+    boundary_ts_ms: i64,
+    now_ms: i64,
+) -> usize {
+    for (idx, offset_ms) in plan.offsets_ms.iter().enumerate() {
+        if boundary_ts_ms.saturating_add(*offset_ms) >= now_ms {
+            return idx;
+        }
+    }
+    plan.offsets_ms.len()
+}
+
+fn next_boundary_ts_ms(now_ms: i64, period_ms: i64) -> i64 {
+    let period_ms = period_ms.max(1);
+    let remainder = now_ms.rem_euclid(period_ms);
+    if remainder == 0 {
+        now_ms
+    } else {
+        now_ms.saturating_add(period_ms.saturating_sub(remainder))
+    }
+}
+
+impl BoundaryScanState {
+    fn new(mode: AutoScanMode, now_ms: i64) -> Option<Self> {
+        let plan = short_cycle_boundary_scan_plan(mode)?;
+        let mut boundary_ts_ms = next_boundary_ts_ms(now_ms, plan.period_ms);
+        let mut next_offset_idx = first_pending_boundary_offset_idx(plan, boundary_ts_ms, now_ms);
+        while next_offset_idx >= plan.offsets_ms.len() {
+            boundary_ts_ms = boundary_ts_ms.saturating_add(plan.period_ms);
+            next_offset_idx = first_pending_boundary_offset_idx(plan, boundary_ts_ms, now_ms);
+        }
+
+        Some(Self {
+            plan,
+            boundary_ts_ms,
+            next_offset_idx,
+            shot_attempts: 0,
+            shot_failures: 0,
+            fallback_due_ts_ms: None,
+        })
+    }
+
+    fn next_due_ts_ms(&self) -> Option<i64> {
+        if self.next_offset_idx < self.plan.offsets_ms.len() {
+            return Some(
+                self.boundary_ts_ms
+                    .saturating_add(self.plan.offsets_ms[self.next_offset_idx]),
+            );
+        }
+        self.fallback_due_ts_ms
+    }
+
+    fn next_trigger(&self) -> Option<ScanTrigger> {
+        if self.next_offset_idx < self.plan.offsets_ms.len() {
+            let offset_ms = self.plan.offsets_ms[self.next_offset_idx];
+            return Some(ScanTrigger {
+                kind: ScanTriggerKind::Boundary,
+                boundary_ts_ms: Some(self.boundary_ts_ms),
+                offset_ms: Some(offset_ms),
+            });
+        }
+        self.fallback_due_ts_ms.map(|_| ScanTrigger {
+            kind: ScanTriggerKind::BoundaryFailureFallback,
+            boundary_ts_ms: Some(self.boundary_ts_ms),
+            offset_ms: Some(self.plan.failure_fallback_offset_ms),
+        })
+    }
+
+    fn roll_to_next_boundary(&mut self, now_ms: i64) {
+        let mut boundary_ts_ms = self.boundary_ts_ms.saturating_add(self.plan.period_ms);
+        let mut next_offset_idx =
+            first_pending_boundary_offset_idx(self.plan, boundary_ts_ms, now_ms);
+        while next_offset_idx >= self.plan.offsets_ms.len() {
+            boundary_ts_ms = boundary_ts_ms.saturating_add(self.plan.period_ms);
+            next_offset_idx = first_pending_boundary_offset_idx(self.plan, boundary_ts_ms, now_ms);
+        }
+        self.boundary_ts_ms = boundary_ts_ms;
+        self.next_offset_idx = next_offset_idx;
+        self.shot_attempts = 0;
+        self.shot_failures = 0;
+        self.fallback_due_ts_ms = None;
+    }
+
+    fn mark_trigger_result(&mut self, trigger_kind: ScanTriggerKind, success: bool, now_ms: i64) {
+        match trigger_kind {
+            ScanTriggerKind::Boundary => {
+                self.shot_attempts = self.shot_attempts.saturating_add(1);
+                if !success {
+                    self.shot_failures = self.shot_failures.saturating_add(1);
+                }
+                self.next_offset_idx = self.next_offset_idx.saturating_add(1);
+                if self.next_offset_idx >= self.plan.offsets_ms.len() {
+                    if self.shot_attempts > 0 && self.shot_failures == self.shot_attempts {
+                        self.fallback_due_ts_ms = Some(
+                            self.boundary_ts_ms
+                                .saturating_add(self.plan.failure_fallback_offset_ms),
+                        );
+                    } else {
+                        self.roll_to_next_boundary(now_ms);
+                    }
+                }
+            }
+            ScanTriggerKind::BoundaryFailureFallback => {
+                self.roll_to_next_boundary(now_ms);
+            }
+            ScanTriggerKind::Baseline => {}
+        }
+    }
+}
+
+fn next_scan_wake_deadline_ms(
+    baseline_due_ts_ms: i64,
+    boundary_state: Option<&BoundaryScanState>,
+) -> i64 {
+    match boundary_state.and_then(BoundaryScanState::next_due_ts_ms) {
+        Some(boundary_due_ts_ms) => baseline_due_ts_ms.min(boundary_due_ts_ms),
+        None => baseline_due_ts_ms,
+    }
+}
+
+fn next_scan_trigger_due(
+    now_ms: i64,
+    baseline_due_ts_ms: i64,
+    boundary_state: Option<&BoundaryScanState>,
+) -> Option<ScanTrigger> {
+    if let Some(state) = boundary_state {
+        if let Some(boundary_due_ts_ms) = state.next_due_ts_ms() {
+            if boundary_due_ts_ms <= now_ms {
+                return state.next_trigger();
+            }
+        }
+    }
+    if baseline_due_ts_ms <= now_ms {
+        return Some(ScanTrigger {
+            kind: ScanTriggerKind::Baseline,
+            boundary_ts_ms: None,
+            offset_ms: None,
+        });
+    }
+    None
 }
 
 fn scan_error_is_rate_limit(raw: &str) -> bool {
@@ -900,6 +1144,7 @@ struct ComplementExitPolicy {
     fee_bps: i64,
     exit_target_sum: Decimal,
     exit_max_hold_ms: u64,
+    monitor_poll_interval_ms: u64,
 }
 
 enum LoopAction {
@@ -1759,7 +2004,7 @@ fn build_complement_monitor_exit_opportunity(
                 "exit_max_hold_ms": policy.exit_max_hold_ms,
                 "force_exit": force_exit,
                 "raw_edge_after_fee_bps": raw_edge_after_fee_bps,
-                "monitor_poll_interval_ms": COMPLEMENT_MONITOR_MIN_REFRESH_INTERVAL_MS,
+                "monitor_poll_interval_ms": policy.monitor_poll_interval_ms,
             },
             "bundle": {
                 "bundle_id": format!("bundle-complement-monitor-exit-{opportunity_seq}"),
@@ -1927,6 +2172,7 @@ fn select_due_complement_positions(
     schedule: &HashMap<String, i64>,
     now_ms: i64,
     exit_policy: ComplementExitPolicy,
+    max_workers: usize,
 ) -> (Vec<String>, usize) {
     let mut due_positions = Vec::new();
     for (pair_key, position) in positions {
@@ -1946,7 +2192,7 @@ fn select_due_complement_positions(
     let total_due = due_positions.len();
     let selected = due_positions
         .into_iter()
-        .take(COMPLEMENT_MONITOR_MAX_WORKERS)
+        .take(max_workers.max(1))
         .map(|(pair_key, _)| pair_key)
         .collect();
     (selected, total_due)
@@ -1955,8 +2201,8 @@ fn select_due_complement_positions(
 fn spawn_complement_position_monitor(
     run_id: String,
     rest_url: String,
-    request_timeout_ms: u64,
     request_budget: RequestBudgetGovernor,
+    monitor_settings: ComplementMonitorSettings,
     exit_policy: ComplementExitPolicy,
     snapshot_path: PathBuf,
     initial_positions: Option<HashMap<String, ComplementTrackedPosition>>,
@@ -1998,9 +2244,11 @@ fn spawn_complement_position_monitor(
         info!(
             event_name = "complement_monitor_started",
             run_id = %run_id,
-            scheduler_tick_ms = COMPLEMENT_MONITOR_SCHEDULER_TICK_MS,
-            min_refresh_interval_ms = COMPLEMENT_MONITOR_MIN_REFRESH_INTERVAL_MS,
-            max_workers = COMPLEMENT_MONITOR_MAX_WORKERS,
+            scheduler_tick_ms = monitor_settings.scheduler_tick_ms,
+            min_refresh_interval_ms = monitor_settings.min_refresh_interval_ms,
+            max_workers = monitor_settings.max_workers,
+            fetch_timeout_ms = monitor_settings.fetch_policy.timeout_ms,
+            fetch_max_attempts = monitor_settings.fetch_policy.max_attempts,
             exit_target_sum = %exit_policy.exit_target_sum,
             exit_max_hold_ms = exit_policy.exit_max_hold_ms,
             "complement_monitor_started"
@@ -2050,7 +2298,7 @@ fn spawn_complement_position_monitor(
                         );
                     }
                 }
-                _ = sleep(Duration::from_millis(COMPLEMENT_MONITOR_SCHEDULER_TICK_MS)) => {
+                _ = sleep(Duration::from_millis(monitor_settings.scheduler_tick_ms)) => {
                     if positions.is_empty() {
                         continue;
                     }
@@ -2066,6 +2314,7 @@ fn spawn_complement_position_monitor(
                         &next_refresh_schedule_ms,
                         now_ms,
                         exit_policy,
+                        monitor_settings.max_workers,
                     );
                     if scheduled_pair_keys.is_empty() {
                         continue;
@@ -2089,27 +2338,28 @@ fn spawn_complement_position_monitor(
                             &mut next_refresh_schedule_ms,
                             &pair_key,
                             now_ms,
-                            COMPLEMENT_MONITOR_MIN_REFRESH_INTERVAL_MS,
+                            monitor_settings.min_refresh_interval_ms,
                         );
 
                         let client = client.clone();
                         let rest_url = rest_url.clone();
+                        let fetch_policy = monitor_settings.fetch_policy;
                         let request_budget = request_budget.clone();
                         probes.spawn(async move {
                             let eval_now_ms = domain::now_ms();
                             let (leg_a_outcome, leg_b_outcome) = tokio::join!(
-                                fetch_polymarket_top_of_book_with_telemetry(
+                                fetch_polymarket_top_of_book_with_policy_and_telemetry(
                                     &client,
                                     &rest_url,
                                     &position.leg_a_market_id,
-                                    request_timeout_ms,
+                                    fetch_policy,
                                     Some(&request_budget),
                                 ),
-                                fetch_polymarket_top_of_book_with_telemetry(
+                                fetch_polymarket_top_of_book_with_policy_and_telemetry(
                                     &client,
                                     &rest_url,
                                     &position.leg_b_market_id,
-                                    request_timeout_ms,
+                                    fetch_policy,
                                     Some(&request_budget),
                                 )
                             );
@@ -3987,6 +4237,159 @@ fn detect_auto_scan_mode(strategies: &[String]) -> Result<AutoScanMode> {
     ))
 }
 
+fn detect_primary_complement_mode(strategies: &[String]) -> Option<AutoScanMode> {
+    let has_complement_5m = strategies
+        .iter()
+        .any(|strategy_id| strategy_id.trim() == "complement_arb_5m_v1");
+    if has_complement_5m {
+        return Some(AutoScanMode::ComplementArb5m);
+    }
+    let has_complement_mid = strategies
+        .iter()
+        .any(|strategy_id| strategy_id.trim() == "complement_arb_mid_v1");
+    if has_complement_mid {
+        return Some(AutoScanMode::ComplementArbMid);
+    }
+    let has_complement_legacy = strategies
+        .iter()
+        .any(|strategy_id| strategy_id.trim() == "complement_arb_v1");
+    if has_complement_legacy {
+        return Some(AutoScanMode::ComplementArb);
+    }
+    None
+}
+
+fn short_cycle_scan_contract_interval_ms(mode: AutoScanMode) -> Option<u64> {
+    match mode {
+        AutoScanMode::ComplementArbMid => Some(SHORT_CYCLE_MID_BASELINE_INTERVAL_MS),
+        AutoScanMode::ComplementArb5m => Some(SHORT_CYCLE_5M_BASELINE_INTERVAL_MS),
+        _ => None,
+    }
+}
+
+fn short_cycle_scan_timeout_ms(mode: AutoScanMode) -> Option<u64> {
+    match mode {
+        AutoScanMode::ComplementArbMid => Some(SHORT_CYCLE_MID_SCAN_TIMEOUT_MS),
+        AutoScanMode::ComplementArb5m => Some(SHORT_CYCLE_5M_SCAN_TIMEOUT_MS),
+        _ => None,
+    }
+}
+
+fn scan_fetch_policy_for_mode(cfg: &AppConfig, mode: AutoScanMode) -> TopOfBookFetchPolicy {
+    let default_timeout_ms = cfg.scan_request_timeout_ms.max(1);
+    match mode {
+        AutoScanMode::ComplementArbMid => TopOfBookFetchPolicy {
+            timeout_ms: SHORT_CYCLE_MID_SCAN_TIMEOUT_MS,
+            max_attempts: SHORT_CYCLE_MID_SCAN_MAX_ATTEMPTS,
+            retry_base_delay_ms: 150,
+        },
+        AutoScanMode::ComplementArb5m => TopOfBookFetchPolicy {
+            timeout_ms: SHORT_CYCLE_5M_SCAN_TIMEOUT_MS,
+            max_attempts: SHORT_CYCLE_5M_SCAN_MAX_ATTEMPTS,
+            retry_base_delay_ms: 120,
+        },
+        _ => TopOfBookFetchPolicy::with_defaults(default_timeout_ms),
+    }
+}
+
+fn complement_monitor_settings_for_mode(
+    mode: Option<AutoScanMode>,
+    request_timeout_ms: u64,
+) -> ComplementMonitorSettings {
+    match mode {
+        Some(AutoScanMode::ComplementArb5m) => ComplementMonitorSettings {
+            scheduler_tick_ms: COMPLEMENT_MONITOR_SCHEDULER_TICK_MS,
+            min_refresh_interval_ms: SHORT_CYCLE_5M_MONITOR_MIN_REFRESH_INTERVAL_MS,
+            max_workers: COMPLEMENT_MONITOR_MAX_WORKERS,
+            fetch_policy: TopOfBookFetchPolicy {
+                timeout_ms: SHORT_CYCLE_5M_MONITOR_TIMEOUT_MS.min(request_timeout_ms.max(1)),
+                max_attempts: SHORT_CYCLE_5M_MONITOR_MAX_ATTEMPTS,
+                retry_base_delay_ms: 100,
+            },
+        },
+        Some(AutoScanMode::ComplementArbMid) => ComplementMonitorSettings {
+            scheduler_tick_ms: COMPLEMENT_MONITOR_SCHEDULER_TICK_MS,
+            min_refresh_interval_ms: SHORT_CYCLE_MID_MONITOR_MIN_REFRESH_INTERVAL_MS,
+            max_workers: COMPLEMENT_MONITOR_MAX_WORKERS,
+            fetch_policy: TopOfBookFetchPolicy {
+                timeout_ms: SHORT_CYCLE_MID_MONITOR_TIMEOUT_MS.min(request_timeout_ms.max(1)),
+                max_attempts: SHORT_CYCLE_MID_MONITOR_MAX_ATTEMPTS,
+                retry_base_delay_ms: 150,
+            },
+        },
+        _ => ComplementMonitorSettings {
+            scheduler_tick_ms: COMPLEMENT_MONITOR_SCHEDULER_TICK_MS,
+            min_refresh_interval_ms: COMPLEMENT_MONITOR_MIN_REFRESH_INTERVAL_MS,
+            max_workers: COMPLEMENT_MONITOR_MAX_WORKERS,
+            fetch_policy: TopOfBookFetchPolicy::with_defaults(request_timeout_ms),
+        },
+    }
+}
+
+fn ingestion_recovery_profile_for_mode(mode: Option<AutoScanMode>) -> IngestionRecoveryProfile {
+    match mode {
+        Some(AutoScanMode::ComplementArb5m) => IngestionRecoveryProfile {
+            reconnect_backoff_ms: SHORT_CYCLE_5M_RECONNECT_BACKOFF_BASE_MS,
+            recovery_policy: RecoveryPolicy {
+                connect_timeout_ms: SHORT_CYCLE_5M_RECOVERY_CONNECT_TIMEOUT_MS,
+                snapshot_phase_timeout_ms: SHORT_CYCLE_5M_RECOVERY_SNAPSHOT_TIMEOUT_MS,
+                reconnect_max_elapsed_ms: SHORT_CYCLE_5M_RECOVERY_MAX_ELAPSED_MS,
+                reconnect_backoff_cap_ms: SHORT_CYCLE_5M_RECONNECT_BACKOFF_CAP_MS,
+                stream_idle_timeout_ms: SHORT_CYCLE_5M_STREAM_IDLE_TIMEOUT_MS,
+            },
+        },
+        Some(AutoScanMode::ComplementArbMid) => IngestionRecoveryProfile {
+            reconnect_backoff_ms: SHORT_CYCLE_MID_RECONNECT_BACKOFF_BASE_MS,
+            recovery_policy: RecoveryPolicy {
+                connect_timeout_ms: SHORT_CYCLE_MID_RECOVERY_CONNECT_TIMEOUT_MS,
+                snapshot_phase_timeout_ms: SHORT_CYCLE_MID_RECOVERY_SNAPSHOT_TIMEOUT_MS,
+                reconnect_max_elapsed_ms: SHORT_CYCLE_MID_RECOVERY_MAX_ELAPSED_MS,
+                reconnect_backoff_cap_ms: SHORT_CYCLE_MID_RECONNECT_BACKOFF_CAP_MS,
+                stream_idle_timeout_ms: SHORT_CYCLE_MID_STREAM_IDLE_TIMEOUT_MS,
+            },
+        },
+        _ => IngestionRecoveryProfile {
+            reconnect_backoff_ms: 500,
+            recovery_policy: RecoveryPolicy::default(),
+        },
+    }
+}
+
+fn apply_short_cycle_scan_contract(run_id: &str, cfg: &mut AppConfig, mode: AutoScanMode) {
+    let Some(contract_interval_ms) = short_cycle_scan_contract_interval_ms(mode) else {
+        return;
+    };
+    let Some(contract_timeout_ms) = short_cycle_scan_timeout_ms(mode) else {
+        return;
+    };
+
+    let prev_interval_ms = cfg.scan_interval_ms;
+    let prev_timeout_ms = cfg.scan_request_timeout_ms;
+    let prev_adaptive_max_interval_ms = cfg.scan_adaptive_max_interval_ms;
+
+    cfg.scan_interval_ms = contract_interval_ms;
+    cfg.scan_request_timeout_ms = contract_timeout_ms;
+    cfg.scan_adaptive_max_interval_ms = cfg.scan_adaptive_max_interval_ms.max(cfg.scan_interval_ms);
+
+    let changed = prev_interval_ms != cfg.scan_interval_ms
+        || prev_timeout_ms != cfg.scan_request_timeout_ms
+        || prev_adaptive_max_interval_ms != cfg.scan_adaptive_max_interval_ms;
+    if changed {
+        info!(
+            event_name = "scan_cadence_contract_applied",
+            run_id = %run_id,
+            auto_scan_mode = ?mode,
+            previous_scan_interval_ms = prev_interval_ms,
+            scan_interval_ms = cfg.scan_interval_ms,
+            previous_scan_request_timeout_ms = prev_timeout_ms,
+            scan_request_timeout_ms = cfg.scan_request_timeout_ms,
+            previous_scan_adaptive_max_interval_ms = prev_adaptive_max_interval_ms,
+            scan_adaptive_max_interval_ms = cfg.scan_adaptive_max_interval_ms,
+            "scan_cadence_contract_applied"
+        );
+    }
+}
+
 fn closeout_probability_threshold() -> Decimal {
     Decimal::new(80, 2)
 }
@@ -4403,6 +4806,7 @@ async fn scan_candidates(
     let cycle_started = std::time::Instant::now();
     let client = Client::new();
     let gamma_timeout_ms = (cfg.scan_request_timeout_ms.saturating_mul(4)).max(10_000);
+    let book_fetch_policy = scan_fetch_policy_for_mode(cfg, mode);
     let now_ms = domain::now_ms();
     let (query, query_context) = build_market_scan_query(cfg, mode, now_ms)?;
     let records = if matches!(mode, AutoScanMode::CloseoutProb) || mode.is_short_cycle_complement()
@@ -4474,14 +4878,14 @@ async fn scan_candidates(
         };
         let client_for_task = client.clone();
         let rest_url = cfg.market_rest_url.clone();
-        let timeout_ms = cfg.scan_request_timeout_ms;
+        let fetch_policy = book_fetch_policy;
         let request_budget_for_task = request_budget.clone();
         token_join_set.spawn(async move {
-            let outcome = fetch_polymarket_top_of_book_with_telemetry(
+            let outcome = fetch_polymarket_top_of_book_with_policy_and_telemetry(
                 &client_for_task,
                 &rest_url,
                 &token_id,
-                timeout_ms,
+                fetch_policy,
                 Some(&request_budget_for_task),
             )
             .await;
@@ -4533,14 +4937,14 @@ async fn scan_candidates(
             };
             let client_for_task = client.clone();
             let rest_url = cfg.market_rest_url.clone();
-            let timeout_ms = cfg.scan_request_timeout_ms;
+            let fetch_policy = book_fetch_policy;
             let request_budget_for_task = request_budget.clone();
             token_join_set.spawn(async move {
-                let outcome = fetch_polymarket_top_of_book_with_telemetry(
+                let outcome = fetch_polymarket_top_of_book_with_policy_and_telemetry(
                     &client_for_task,
                     &rest_url,
                     &token_id,
-                    timeout_ms,
+                    fetch_policy,
                     Some(&request_budget_for_task),
                 )
                 .await;
@@ -4943,7 +5347,11 @@ fn spawn_candidate_scanner(
     let (control_tx, mut control_rx) = mpsc::channel(2);
     let join_handle = tokio::spawn(async move {
         let mut adaptive_scan_state = AdaptiveScanState::new(&cfg, mode);
+        let now_ms = domain::now_ms();
         let initial_profile = adaptive_scan_state.profile();
+        let mut baseline_due_ts_ms =
+            saturating_add_ms(now_ms, initial_profile.effective_interval_ms);
+        let mut boundary_scan_state = BoundaryScanState::new(mode, now_ms);
         info!(
             event_name = "candidate_pool_scanner_started",
             run_id = %run_id,
@@ -4953,9 +5361,14 @@ fn spawn_candidate_scanner(
             scan_adaptive_max_interval_ms = cfg.scan_adaptive_max_interval_ms,
             effective_scan_interval_ms = initial_profile.effective_interval_ms,
             effective_scan_max_workers = initial_profile.effective_workers,
+            boundary_plan_enabled = boundary_scan_state.is_some(),
             "candidate_pool_scanner_started"
         );
         loop {
+            let now_ms = domain::now_ms();
+            let wake_deadline_ms =
+                next_scan_wake_deadline_ms(baseline_due_ts_ms, boundary_scan_state.as_ref());
+            let wait_ms = wake_deadline_ms.saturating_sub(now_ms).max(0) as u64;
             tokio::select! {
                 maybe_control = control_rx.recv() => {
                     match maybe_control {
@@ -4979,11 +5392,39 @@ fn spawn_candidate_scanner(
                         }
                     }
                 }
-                _ = sleep(Duration::from_millis(adaptive_scan_state.profile().effective_interval_ms)) => {
+                _ = sleep(Duration::from_millis(wait_ms)) => {
+                    let trigger_now_ms = domain::now_ms();
+                    let Some(trigger) = next_scan_trigger_due(
+                        trigger_now_ms,
+                        baseline_due_ts_ms,
+                        boundary_scan_state.as_ref(),
+                    ) else {
+                        continue;
+                    };
                     let scan_profile = adaptive_scan_state.profile();
+                    debug!(
+                        event_name = "candidate_scan_triggered",
+                        run_id = %run_id,
+                        auto_scan_mode = ?mode,
+                        trigger = trigger.kind.as_str(),
+                        boundary_ts_ms = ?trigger.boundary_ts_ms,
+                        boundary_offset_ms = ?trigger.offset_ms,
+                        effective_scan_interval_ms = scan_profile.effective_interval_ms,
+                        effective_scan_max_workers = scan_profile.effective_workers,
+                        pressure_level = scan_profile.pressure_level,
+                        "candidate_scan_triggered"
+                    );
                     match scan_candidates(&cfg, mode, request_budget.clone(), scan_profile.effective_workers).await {
                         Ok(scan_result) => {
                             adaptive_scan_state.register_success(&run_id, &scan_result.stats);
+                            let next_profile = adaptive_scan_state.profile();
+                            if matches!(trigger.kind, ScanTriggerKind::Baseline) {
+                                baseline_due_ts_ms =
+                                    saturating_add_ms(domain::now_ms(), next_profile.effective_interval_ms);
+                            }
+                            if let Some(state) = boundary_scan_state.as_mut() {
+                                state.mark_trigger_result(trigger.kind, true, domain::now_ms());
+                            }
                             if tx.send(scan_result.snapshot).await.is_err() {
                                 break;
                             }
@@ -4992,10 +5433,20 @@ fn spawn_candidate_scanner(
                             let error_text = err.to_string();
                             adaptive_scan_state.register_failure(&run_id, &error_text);
                             let next_profile = adaptive_scan_state.profile();
+                            if matches!(trigger.kind, ScanTriggerKind::Baseline) {
+                                baseline_due_ts_ms =
+                                    saturating_add_ms(domain::now_ms(), next_profile.effective_interval_ms);
+                            }
+                            if let Some(state) = boundary_scan_state.as_mut() {
+                                state.mark_trigger_result(trigger.kind, false, domain::now_ms());
+                            }
                             warn!(
                                 event_name = "candidate_pool_scan_failed",
                                 run_id = %run_id,
                                 auto_scan_mode = ?mode,
+                                trigger = trigger.kind.as_str(),
+                                boundary_ts_ms = ?trigger.boundary_ts_ms,
+                                boundary_offset_ms = ?trigger.offset_ms,
                                 pressure_level = next_profile.pressure_level,
                                 effective_scan_max_workers = next_profile.effective_workers,
                                 retry_after_ms = next_profile.effective_interval_ms,
@@ -5461,7 +5912,7 @@ fn print_help() {
            --scan-market-limit <N>       Auto-mode scanner: gamma fetch size (default: 500)\n\
            --scan-top-volume <N>         Auto-mode scanner: complement mode top N by volume; closeout mode scans full 2h window set (default: 80)\n\
            --scan-max-workers <N>        Auto-mode scanner: max concurrent /book workers (default: 8)\n\
-           --scan-interval-ms <MS>       Auto-mode scanner: refresh interval (default: 20000)\n\
+           --scan-interval-ms <MS>       Auto-mode scanner: refresh interval (default: 20000; short-cycle auto mode enforces contract baseline)\n\
            --scan-adaptive-max-interval-ms <MS>\n\
                                          Auto-mode scanner: adaptive backoff cap for scan interval (default: 60000)\n\
            --scan-min-edge-bps <BPS>     Auto-mode scanner: candidate filter threshold (default: -20)\n\
@@ -5470,7 +5921,7 @@ fn print_help() {
            --scan-switch-min-improvement-bps <BPS>\n\
                                          Auto-mode scanner: min edge improvement to switch market (default: 2)\n\
            --scan-request-timeout-ms <MS>\n\
-                                         Auto-mode scanner: per-request timeout (default: 3000)\n\
+                                         Auto-mode scanner: per-request timeout (default: 3000; short-cycle auto mode enforces contract timeout)\n\
            --book-request-budget-rps <N>\n\
                                         Shared `/book` request budget: permits per second across scanner/monitor/recovery (default: 40)\n\
            --book-request-budget-burst <N>\n\
@@ -5508,6 +5959,8 @@ fn build_runtime_with_market_ids(
     book_request_budget: &RequestBudgetGovernor,
 ) -> IngestionRuntime {
     let market_ids = normalize_market_ids(market_ids);
+    let recovery_profile =
+        ingestion_recovery_profile_for_mode(detect_primary_complement_mode(&cfg.strategies));
     match cfg.source {
         MarketSource::Mock => {
             let stream = match max_events_limit(cfg.max_events) {
@@ -5530,8 +5983,14 @@ fn build_runtime_with_market_ids(
                 cfg.market_rest_url.clone(),
                 Some(book_request_budget.clone()),
             );
-            let ingestion =
-                ResilientIngestion::new(stream, snapshot, run_id.to_string(), market_ids, 500);
+            let ingestion = ResilientIngestion::new_with_recovery_policy(
+                stream,
+                snapshot,
+                run_id.to_string(),
+                market_ids,
+                recovery_profile.reconnect_backoff_ms,
+                recovery_profile.recovery_policy,
+            );
             IngestionRuntime::Polymarket(Box::new(ingestion))
         }
     }
@@ -5794,6 +6253,7 @@ pub async fn run() -> Result<()> {
             }
             MarketSelectMode::Auto => {
                 let mode = detect_auto_scan_mode(&cfg.strategies)?;
+                apply_short_cycle_scan_contract(&run_id, &mut cfg, mode);
                 auto_scan_mode = Some(mode);
                 let best =
                     bootstrap_auto_candidate(&run_id, &cfg, mode, book_request_budget.clone())
@@ -5830,6 +6290,13 @@ pub async fn run() -> Result<()> {
             }
         }
     }
+
+    let complement_monitor_settings = complement_monitor_settings_for_mode(
+        detect_primary_complement_mode(&cfg.strategies),
+        cfg.scan_request_timeout_ms,
+    );
+    let ingestion_recovery_profile =
+        ingestion_recovery_profile_for_mode(detect_primary_complement_mode(&cfg.strategies));
 
     let closeout_strategy_enabled = cfg
         .strategies
@@ -5907,12 +6374,13 @@ pub async fn run() -> Result<()> {
         complement_monitor = Some(spawn_complement_position_monitor(
             run_id.clone(),
             cfg.market_rest_url.clone(),
-            cfg.scan_request_timeout_ms,
             book_request_budget.clone(),
+            complement_monitor_settings,
             ComplementExitPolicy {
                 fee_bps: cfg.fee_bps,
                 exit_target_sum: cfg.complement_exit_target_sum,
                 exit_max_hold_ms: cfg.complement_exit_max_hold_ms,
+                monitor_poll_interval_ms: complement_monitor_settings.min_refresh_interval_ms,
             },
             complement_state_snapshot_file.clone(),
             Some(recovered_complement_positions),
@@ -5976,9 +6444,17 @@ pub async fn run() -> Result<()> {
         closeout_recovered_positions = closeout_open_positions.len(),
         complement_monitor_running = complement_monitor.is_some(),
         complement_monitor_enabled = complement_strategy_enabled && matches!(cfg.source, MarketSource::Polymarket),
-        complement_monitor_min_refresh_interval_ms = COMPLEMENT_MONITOR_MIN_REFRESH_INTERVAL_MS,
-        complement_monitor_scheduler_tick_ms = COMPLEMENT_MONITOR_SCHEDULER_TICK_MS,
-        complement_monitor_max_workers = COMPLEMENT_MONITOR_MAX_WORKERS,
+        complement_monitor_min_refresh_interval_ms = complement_monitor_settings.min_refresh_interval_ms,
+        complement_monitor_scheduler_tick_ms = complement_monitor_settings.scheduler_tick_ms,
+        complement_monitor_max_workers = complement_monitor_settings.max_workers,
+        complement_monitor_fetch_timeout_ms = complement_monitor_settings.fetch_policy.timeout_ms,
+        complement_monitor_fetch_max_attempts = complement_monitor_settings.fetch_policy.max_attempts,
+        reconnect_backoff_ms = ingestion_recovery_profile.reconnect_backoff_ms,
+        reconnect_backoff_cap_ms = ingestion_recovery_profile.recovery_policy.reconnect_backoff_cap_ms,
+        reconnect_connect_timeout_ms = ingestion_recovery_profile.recovery_policy.connect_timeout_ms,
+        reconnect_snapshot_phase_timeout_ms = ingestion_recovery_profile.recovery_policy.snapshot_phase_timeout_ms,
+        reconnect_max_elapsed_ms = ingestion_recovery_profile.recovery_policy.reconnect_max_elapsed_ms,
+        stream_idle_timeout_ms = ingestion_recovery_profile.recovery_policy.stream_idle_timeout_ms,
         complement_state_snapshot_path = %complement_state_snapshot_file.display(),
         complement_recovered_positions = complement_open_positions.len(),
         complement_frozen_pairs = complement_frozen_pairs.len(),
@@ -6206,12 +6682,14 @@ pub async fn run() -> Result<()> {
                     complement_monitor = Some(spawn_complement_position_monitor(
                         run_id.clone(),
                         cfg.market_rest_url.clone(),
-                        cfg.scan_request_timeout_ms,
                         book_request_budget.clone(),
+                        complement_monitor_settings,
                         ComplementExitPolicy {
                             fee_bps: cfg.fee_bps,
                             exit_target_sum: cfg.complement_exit_target_sum,
                             exit_max_hold_ms: cfg.complement_exit_max_hold_ms,
+                            monitor_poll_interval_ms: complement_monitor_settings
+                                .min_refresh_interval_ms,
                         },
                         complement_state_snapshot_file.clone(),
                         None,
@@ -6893,6 +7371,7 @@ mod tests {
                 fee_bps: 0,
                 exit_target_sum: Decimal::ONE,
                 exit_max_hold_ms: 3_600_000,
+                monitor_poll_interval_ms: COMPLEMENT_MONITOR_MIN_REFRESH_INTERVAL_MS,
             },
             1,
             2_000,
@@ -6948,6 +7427,7 @@ mod tests {
                 fee_bps: 0,
                 exit_target_sum: Decimal::new(11, 1),
                 exit_max_hold_ms: 3_600_000,
+                monitor_poll_interval_ms: COMPLEMENT_MONITOR_MIN_REFRESH_INTERVAL_MS,
             },
             7,
             2_000,
@@ -7007,7 +7487,9 @@ mod tests {
                 fee_bps: 0,
                 exit_target_sum: Decimal::ONE,
                 exit_max_hold_ms: 3_600_000,
+                monitor_poll_interval_ms: COMPLEMENT_MONITOR_MIN_REFRESH_INTERVAL_MS,
             },
+            COMPLEMENT_MONITOR_MAX_WORKERS,
         );
         assert_eq!(total_due, 2);
         assert_eq!(selected.first().map(String::as_str), Some("urgent"));
@@ -7811,6 +8293,7 @@ mod tests {
                         Decimal::new(11, 1)
                     },
                     exit_max_hold_ms: DEFAULT_COMPLEMENT_EXIT_MAX_HOLD_MS,
+                    monitor_poll_interval_ms: COMPLEMENT_MONITOR_MIN_REFRESH_INTERVAL_MS,
                 },
                 1,
                 now_ms,
@@ -8201,6 +8684,218 @@ mod tests {
             ..base
         };
         assert!(parse_scan_seed(&fifteen_min, AutoScanMode::ComplementArb5m).is_none());
+    }
+
+    #[test]
+    fn apply_short_cycle_scan_contract_enforces_mode_defaults() {
+        let mut mid_cfg = AppConfig {
+            scan_interval_ms: 20_000,
+            scan_request_timeout_ms: 3_000,
+            scan_adaptive_max_interval_ms: 60_000,
+            ..AppConfig::default()
+        };
+        apply_short_cycle_scan_contract("run-mid", &mut mid_cfg, AutoScanMode::ComplementArbMid);
+        assert_eq!(
+            mid_cfg.scan_interval_ms,
+            SHORT_CYCLE_MID_BASELINE_INTERVAL_MS
+        );
+        assert_eq!(
+            mid_cfg.scan_request_timeout_ms,
+            SHORT_CYCLE_MID_SCAN_TIMEOUT_MS
+        );
+        assert!(mid_cfg.scan_adaptive_max_interval_ms >= mid_cfg.scan_interval_ms);
+
+        let mut five_cfg = AppConfig {
+            scan_interval_ms: 20_000,
+            scan_request_timeout_ms: 3_000,
+            scan_adaptive_max_interval_ms: 60_000,
+            ..AppConfig::default()
+        };
+        apply_short_cycle_scan_contract("run-5m", &mut five_cfg, AutoScanMode::ComplementArb5m);
+        assert_eq!(
+            five_cfg.scan_interval_ms,
+            SHORT_CYCLE_5M_BASELINE_INTERVAL_MS
+        );
+        assert_eq!(
+            five_cfg.scan_request_timeout_ms,
+            SHORT_CYCLE_5M_SCAN_TIMEOUT_MS
+        );
+        assert!(five_cfg.scan_adaptive_max_interval_ms >= five_cfg.scan_interval_ms);
+    }
+
+    #[test]
+    fn short_cycle_boundary_plan_matches_document_offsets() {
+        let mid_plan = short_cycle_boundary_scan_plan(AutoScanMode::ComplementArbMid)
+            .expect("mid mode should expose boundary plan");
+        assert_eq!(mid_plan.period_ms, FIFTEEN_MINUTE_BOUNDARY_PERIOD_MS);
+        assert_eq!(mid_plan.offsets_ms, SHORT_CYCLE_BOUNDARY_OFFSETS_MS);
+        assert_eq!(
+            mid_plan.failure_fallback_offset_ms,
+            SHORT_CYCLE_BOUNDARY_FAILURE_FALLBACK_OFFSET_MS
+        );
+
+        let five_plan = short_cycle_boundary_scan_plan(AutoScanMode::ComplementArb5m)
+            .expect("5m mode should expose boundary plan");
+        assert_eq!(five_plan.period_ms, FIVE_MINUTE_BOUNDARY_PERIOD_MS);
+        assert_eq!(five_plan.offsets_ms, SHORT_CYCLE_BOUNDARY_OFFSETS_MS);
+        assert_eq!(
+            five_plan.failure_fallback_offset_ms,
+            SHORT_CYCLE_BOUNDARY_FAILURE_FALLBACK_OFFSET_MS
+        );
+    }
+
+    #[test]
+    fn scan_fetch_policy_is_tiered_for_short_cycle_modes() {
+        let base_cfg = AppConfig {
+            scan_request_timeout_ms: 3_000,
+            ..AppConfig::default()
+        };
+        let mid_policy = scan_fetch_policy_for_mode(&base_cfg, AutoScanMode::ComplementArbMid);
+        assert_eq!(mid_policy.timeout_ms, SHORT_CYCLE_MID_SCAN_TIMEOUT_MS);
+        assert_eq!(mid_policy.max_attempts, SHORT_CYCLE_MID_SCAN_MAX_ATTEMPTS);
+
+        let five_policy = scan_fetch_policy_for_mode(&base_cfg, AutoScanMode::ComplementArb5m);
+        assert_eq!(five_policy.timeout_ms, SHORT_CYCLE_5M_SCAN_TIMEOUT_MS);
+        assert_eq!(five_policy.max_attempts, SHORT_CYCLE_5M_SCAN_MAX_ATTEMPTS);
+    }
+
+    #[test]
+    fn complement_monitor_settings_are_tiered_for_short_cycle_modes() {
+        let five = complement_monitor_settings_for_mode(Some(AutoScanMode::ComplementArb5m), 3_000);
+        assert_eq!(
+            five.min_refresh_interval_ms,
+            SHORT_CYCLE_5M_MONITOR_MIN_REFRESH_INTERVAL_MS
+        );
+        assert_eq!(
+            five.fetch_policy.timeout_ms,
+            SHORT_CYCLE_5M_MONITOR_TIMEOUT_MS
+        );
+        assert_eq!(
+            five.fetch_policy.max_attempts,
+            SHORT_CYCLE_5M_MONITOR_MAX_ATTEMPTS
+        );
+
+        let mid = complement_monitor_settings_for_mode(Some(AutoScanMode::ComplementArbMid), 3_000);
+        assert_eq!(
+            mid.min_refresh_interval_ms,
+            SHORT_CYCLE_MID_MONITOR_MIN_REFRESH_INTERVAL_MS
+        );
+        assert_eq!(
+            mid.fetch_policy.timeout_ms,
+            SHORT_CYCLE_MID_MONITOR_TIMEOUT_MS
+        );
+        assert_eq!(
+            mid.fetch_policy.max_attempts,
+            SHORT_CYCLE_MID_MONITOR_MAX_ATTEMPTS
+        );
+    }
+
+    #[test]
+    fn boundary_scan_state_schedules_failure_fallback_and_rolls_forward() {
+        let now_ms = 1_771_200_000_000_i64;
+        let mut state = BoundaryScanState::new(AutoScanMode::ComplementArb5m, now_ms)
+            .expect("5m mode should create boundary scheduler state");
+        let boundary_ts_ms = state.boundary_ts_ms;
+
+        state.next_offset_idx = 0;
+        state.shot_attempts = 0;
+        state.shot_failures = 0;
+        state.fallback_due_ts_ms = None;
+
+        for _ in 0..SHORT_CYCLE_BOUNDARY_OFFSETS_MS.len() {
+            state.mark_trigger_result(ScanTriggerKind::Boundary, false, now_ms);
+        }
+        assert_eq!(
+            state.fallback_due_ts_ms,
+            Some(boundary_ts_ms + SHORT_CYCLE_BOUNDARY_FAILURE_FALLBACK_OFFSET_MS)
+        );
+
+        state.mark_trigger_result(
+            ScanTriggerKind::BoundaryFailureFallback,
+            false,
+            boundary_ts_ms + SHORT_CYCLE_BOUNDARY_FAILURE_FALLBACK_OFFSET_MS,
+        );
+        assert!(state.boundary_ts_ms > boundary_ts_ms);
+        assert!(state.fallback_due_ts_ms.is_none());
+        assert_eq!(state.shot_attempts, 0);
+        assert_eq!(state.shot_failures, 0);
+    }
+
+    #[test]
+    fn next_scan_trigger_due_prioritizes_boundary_before_baseline() {
+        let plan = short_cycle_boundary_scan_plan(AutoScanMode::ComplementArb5m)
+            .expect("5m mode should have boundary plan");
+        let boundary_ts_ms = 1_771_200_300_000_i64;
+        let state = BoundaryScanState {
+            plan,
+            boundary_ts_ms,
+            next_offset_idx: 0,
+            shot_attempts: 0,
+            shot_failures: 0,
+            fallback_due_ts_ms: None,
+        };
+        let now_ms = boundary_ts_ms + plan.offsets_ms[0];
+
+        let trigger = next_scan_trigger_due(now_ms, now_ms, Some(&state))
+            .expect("boundary trigger should be due");
+        assert_eq!(trigger.kind, ScanTriggerKind::Boundary);
+        assert_eq!(trigger.boundary_ts_ms, Some(boundary_ts_ms));
+        assert_eq!(trigger.offset_ms, Some(plan.offsets_ms[0]));
+    }
+
+    #[test]
+    fn ingestion_recovery_profile_is_strategy_tiered_for_short_cycle_modes() {
+        let five = ingestion_recovery_profile_for_mode(Some(AutoScanMode::ComplementArb5m));
+        assert_eq!(
+            five.reconnect_backoff_ms,
+            SHORT_CYCLE_5M_RECONNECT_BACKOFF_BASE_MS
+        );
+        assert_eq!(
+            five.recovery_policy.connect_timeout_ms,
+            SHORT_CYCLE_5M_RECOVERY_CONNECT_TIMEOUT_MS
+        );
+        assert_eq!(
+            five.recovery_policy.snapshot_phase_timeout_ms,
+            SHORT_CYCLE_5M_RECOVERY_SNAPSHOT_TIMEOUT_MS
+        );
+        assert_eq!(
+            five.recovery_policy.reconnect_max_elapsed_ms,
+            SHORT_CYCLE_5M_RECOVERY_MAX_ELAPSED_MS
+        );
+        assert_eq!(
+            five.recovery_policy.reconnect_backoff_cap_ms,
+            SHORT_CYCLE_5M_RECONNECT_BACKOFF_CAP_MS
+        );
+        assert_eq!(
+            five.recovery_policy.stream_idle_timeout_ms,
+            SHORT_CYCLE_5M_STREAM_IDLE_TIMEOUT_MS
+        );
+
+        let mid = ingestion_recovery_profile_for_mode(Some(AutoScanMode::ComplementArbMid));
+        assert_eq!(
+            mid.reconnect_backoff_ms,
+            SHORT_CYCLE_MID_RECONNECT_BACKOFF_BASE_MS
+        );
+        assert_eq!(
+            mid.recovery_policy.connect_timeout_ms,
+            SHORT_CYCLE_MID_RECOVERY_CONNECT_TIMEOUT_MS
+        );
+        assert_eq!(
+            mid.recovery_policy.snapshot_phase_timeout_ms,
+            SHORT_CYCLE_MID_RECOVERY_SNAPSHOT_TIMEOUT_MS
+        );
+        assert_eq!(
+            mid.recovery_policy.reconnect_max_elapsed_ms,
+            SHORT_CYCLE_MID_RECOVERY_MAX_ELAPSED_MS
+        );
+        assert_eq!(
+            mid.recovery_policy.reconnect_backoff_cap_ms,
+            SHORT_CYCLE_MID_RECONNECT_BACKOFF_CAP_MS
+        );
+        assert_eq!(
+            mid.recovery_policy.stream_idle_timeout_ms,
+            SHORT_CYCLE_MID_STREAM_IDLE_TIMEOUT_MS
+        );
     }
 
     #[test]

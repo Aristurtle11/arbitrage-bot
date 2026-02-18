@@ -1,10 +1,14 @@
 services:
   arbitrage-bot:
-    build: .
+    build:
+      context: .
+      dockerfile: Dockerfile
     image: arbitrage-bot:latest
+    container_name: arbitrage-bot-5m
     restart: unless-stopped
+    stop_grace_period: 30s
     environment:
-      RUST_LOG: warn
+      RUST_LOG: ${RUST_LOG:-warn}
     command:
       - "--run-mode"
       - "low-latency"
@@ -13,24 +17,28 @@ services:
       - "--market-select-mode"
       - "auto"
       - "--strategies"
-      - "complement_arb_v1"
+      - "complement_arb_5m_v1"
       - "--min-edge-bps"
-      - "1"
+      - "-20"
       - "--max-events"
       - "-1"
       - "--scan-top-volume"
       - "120"
       - "--scan-max-workers"
-      - "8"
+      - "4"
       - "--scan-candidate-pool-size"
       - "20"
-      - "--scan-interval-ms"
-      - "20000"
       - "--scan-switch-min-improvement-bps"
       - "2"
-      - "--scan-request-timeout-ms"
-      - "6000"
+      - "--book-request-budget-rps"
+      - "40"
+      - "--book-request-budget-burst"
+      - "40"
+      - "--ws-url"
+      - "wss://ws-subscriptions-clob.polymarket.com/ws/market"
+      - "--rest-url"
+      - "https://clob.polymarket.com"
       - "--output"
-      - "/app/data/events.jsonl"
+      - "/app/data/events_5m_auto.jsonl"
     volumes:
       - ./data:/app/data

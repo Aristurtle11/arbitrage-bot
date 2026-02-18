@@ -47,6 +47,8 @@ MVP 关注稳定性和可回归，不以性能压测为主。
 - 恢复路径硬化校验（AB-046）：REST snapshot/recovery 需覆盖“请求超时 + 错误分级（含 `RECOVERY_TIMEOUT`）+ 429 重试/预算反馈”；reconnect 需覆盖“最大恢复时长上限触发受控失败”路径。
 - 限流与延迟观测回归（AB-047）：`/book` 拉取 telemetry 需覆盖“attempt/retry/429/budget-wait”计数；scanner 周期事件需覆盖 `retry_amplification/rate_limit_ratio/budget_denied_ratio/scan_cycle_latency_ms`；closeout/complement monitor 周期需覆盖 `monitor_loop_latency_ms` 与请求健康字段。
 - 外置限流报告 smoke（AB-047）：`report-rate-limit-latency.sh` 需覆盖“文本 + JSON 输出字段存在性”与 run-to-run 对比路径。
+- 扫描节奏契约回归（AB-048）：short-cycle scanner 需覆盖 `baseline + boundary 5-shot + T+30s fallback` 调度路径；边界触发事件需可追踪 `trigger/boundary_ts_ms/boundary_offset_ms`。
+- WS idle-timeout 恢复回归（AB-048）：ingestion 需覆盖“读空闲超时触发 reconnect + snapshot recovery”路径，避免静默卡住。
 - 持仓快照恢复校验：complement/closeout monitor 的仓位快照在重启后需恢复 open positions；无效或重复记录需跳过，跨 run 恢复需清除 `pending_exit`。
 - 组合回归门禁（AB-038）：同一集成用例 MUST 同时覆盖 complement `target/max_hold/market_end` 退出触发、重启后仓位恢复继续退出、卖出后资金回笼可复用、重复卖出抑制（不重复下单/不重复执行事件）。
 - 不平衡腿修复校验：当 complement bundle buy/sell 出现腿成交不平衡时，系统需触发 `complement_repair_v1` 单腿去风险卖出；修复失败时需进入 frozen pair fail-safe 并阻止同 pair 新开仓。

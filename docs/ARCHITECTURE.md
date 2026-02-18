@@ -99,7 +99,7 @@ MVP 的重点是可追踪、可测试、可扩展，不是策略收益最大化�
 - 市场选择分层：
   - `manual`（默认）：使用 `--market-ids` 或 `--market-slug` 固定订阅。
 - `auto`：在 app 内启用候选池扫描循环（bounded workers + adaptive cadence）；`complement_arb_v1` 走 implied-cost pair 扫描；`complement_arb_mid_v1` 聚焦未来 1 小时内 `15m|hourly` 市场；`complement_arb_5m_v1` 聚焦未来 1 小时内 `5m` 市场；`closeout_prob_v1` 走 2h closeout + dominant probability（`0.8 <= p < 0.98`）扫描（分页拉取并覆盖窗口全量候选，`/book` 请求重试退避由 `adapters-market` 统一实现），并默认排除 Crypto/股票相关竞猜市场，再根据 edge improvement 动态切换 active pair。scanner 在单周期内 MUST 对重复 token `/book` 拉取做去重缓存；在 429/timeout/fetch failure 压力上升时 MUST 自动拉长扫描间隔并降低有效 worker。
-- 短周期扫描节奏约束见 `docs/SCAN_CADENCE_POLICY.md`：`complement_arb_mid_v1` 使用 `10m baseline + boundary 5-shot`，`complement_arb_5m_v1` 使用 `120s baseline + boundary 5-shot`；两者在 `auto` 模式下 MUST 以独立实例运行，并遵循按策略分档的断线检测/恢复 SLO。
+- 短周期扫描节奏约束见 `docs/SCAN_CADENCE_POLICY.md`：`complement_arb_mid_v1` 使用 `10m baseline + boundary 5-shot`，`complement_arb_5m_v1` 使用 `120s baseline + boundary 5-shot`；若边界窗口扫描全失败 MUST 在 `T+30s` 追加补扫；两者在 `auto` 模式下 MUST 以独立实例运行，并遵循按策略分档的断线检测/恢复 SLO。
 - `closeout_prob_v1` 市场边界：无论 manual 还是 auto，策略初始化阶段 MUST 排除 Crypto/股票相关竞猜市场，不得进入尾盘机会检测链路。
 - 当前套利策略基线：`complement_arb_v1` 可在成对市场上识别 implied cost 互补机会（兼容 legacy 全域扫描）；`complement_arb_mid_v1` 与 `complement_arb_5m_v1` 在 auto 模式下分别聚焦 `15m|hourly` 与 `5m` 短周期候选池；`closeout_prob_v1` 可在 `time_to_end<=2h` 且 dominant leg implied probability 位于 `(0.8, 0.98)` 时生成单腿高胜率机会（按 `p_est=1` 扣费后正边际约束）；closeout 提前止盈卖出由 app 内独立 `Closeout Position Monitor` 基于“真实成交仓位”触发（`p>=0.99` 或到期强平），避免因 active pair 切换丢失止盈观察；执行层已支持单腿与多腿 paper 事件时间线回放。
 - complement 退出基线：app 内独立 `Complement Position Monitor` 仅在双腿 buy fill 后登记 pair 头寸；当 `sum(best_bid)` 回归目标阈值（默认 1.0）、持仓超时（默认 1h）或 market 到期时发出 bundle sell 机会；`max_hold/market_end` 去风险退出会携带 `signal.force_exit=true`，允许在负边际场景完成去风险平仓；卖单终态会回写仓位并释放资金用于后续机会。
@@ -109,6 +109,7 @@ MVP 的重点是可追踪、可测试、可扩展，不是策略收益最大化�
 
 ## 6. Failure Flow (MVP)
 - WS 断线: 进入 reconnect backoff；恢复后触发 REST 补全窗口。
+- WS 读空闲超时: 触发 `ingestion_stream_idle_timeout` 后进入 reconnect backoff；恢复后触发 REST 补全窗口。
 - REST 超时: 按可重试策略重试；snapshot/recovery 阶段超过超时上限时 MUST 触发明确恢复失败事件（如 `recovery_snapshot_phase_timeout` 或 `ingestion_reconnect_timeout_exceeded`），避免静默卡顿。
 - 数据异常: 丢弃非法事件并记录 `data_integrity_error`。
 - 闭盘市场消息: 对 `now_ms >= end_ts_ms` 的 active market raw 消息 MUST 丢弃；Polymarket 模式 SHOULD 尝试重连并移除闭盘 token 订阅，失败时保持“丢弃但不中断主链路”。
