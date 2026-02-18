@@ -133,6 +133,7 @@ pub struct OpportunityBundleLeg {
 #[derive(Debug, Clone, Default)]
 pub struct OpportunitySignal {
     pub side: Option<OpportunitySide>,
+    pub force_exit: bool,
     pub entry_price: Option<Decimal>,
     pub target_price: Option<Decimal>,
     pub gross_edge_bps: Option<i64>,
@@ -236,6 +237,10 @@ impl OpportunitySignal {
             side: value
                 .and_then(|v| json_string_at(v, &["side"]))
                 .and_then(|v| OpportunitySide::parse(v.as_str())),
+            force_exit: value
+                .and_then(|v| json_value_at(v, &["force_exit"]))
+                .and_then(json_bool)
+                .unwrap_or(false),
             entry_price: value
                 .and_then(|v| json_value_at(v, &["entry_price"]))
                 .and_then(json_decimal),
@@ -415,6 +420,19 @@ fn json_u64(value: &Value) -> Option<u64> {
         return u64::try_from(raw).ok();
     }
     value.as_str().and_then(|raw| raw.parse::<u64>().ok())
+}
+
+fn json_bool(value: &Value) -> Option<bool> {
+    if let Some(raw) = value.as_bool() {
+        return Some(raw);
+    }
+    value
+        .as_str()
+        .and_then(|raw| match raw.trim().to_ascii_lowercase().as_str() {
+            "true" | "1" => Some(true),
+            "false" | "0" => Some(false),
+            _ => None,
+        })
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -710,6 +728,7 @@ mod tests {
                 "strategy_version": "closeout_prob_v1",
                 "signal": {
                     "side": "sell",
+                    "force_exit": true,
                     "entry_price": "0.73",
                     "suggested_size": 2,
                     "ttl_ms": "2500",
@@ -761,6 +780,7 @@ mod tests {
             Some("closeout_prob_v1")
         );
         assert_eq!(payload.signal.side, Some(OpportunitySide::Sell));
+        assert!(payload.signal.force_exit);
         assert_eq!(payload.signal.entry_price, Some(Decimal::new(73, 2)));
         assert_eq!(payload.signal.suggested_size, Some(Decimal::new(2, 0)));
         assert_eq!(payload.signal.ttl_ms, Some(2_500));
@@ -811,6 +831,7 @@ mod tests {
 
         let payload = opp.typed_payload();
         assert_eq!(payload.signal.side, Some(OpportunitySide::Buy));
+        assert!(!payload.signal.force_exit);
         assert!(payload.signal.bundle_legs.is_empty());
         assert!(payload.runtime.active_market_option_labels.is_empty());
         assert!(payload.runtime.active_market_end_ts_ms.is_empty());

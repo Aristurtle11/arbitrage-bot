@@ -81,7 +81,7 @@ process_stages:
 
   - id: PS-5B
     name: Model Hardening Priority Lane
-    status: in_progress
+    status: done
     objective: 以套利执行稳定性与资金回笼确定性为目标，优先收敛 Must 风险，再推进 Should 优化。
     items: [AB-035, AB-036, AB-037, AB-038, AB-039, AB-040, AB-041]
     stage_exit_criteria:
@@ -463,6 +463,40 @@ items:
     type: reliability
     dependencies: [AB-023]
     start_condition: 14-day paper trading baseline run is completed and reviewed
+    activation_checklist:
+      required_inputs:
+        - 14-day paper summary report（按 run_id/strategy_id 汇总机会数、终态成交、PnL、资金效率）
+        - candidate coverage evidence（scan hit-rate、miss-rate、sample 窗口与配置参数）
+        - fill-bias evidence（paper 与公开 orderbook 样本偏差统计）
+        - bundle exposure evidence（多腿非原子成交暴露统计与修复结果）
+        - pair identity evidence（pair/leg 映射校验失败样本与原因码分布）
+      pass_criteria:
+        - 输入产物齐全且可追溯到具体 run_id、时间窗口与脚本命令
+        - 评审结论明确给出启动建议（pass/fail/defer）与对应理由
+        - 若结论为 pass，必须给出 AB-024 五个子方向的执行顺序与 owner
+      fail_handling:
+        - 若输入产物缺失，结论必须标记为 defer 并补齐缺失项后再评审
+        - 若存在高风险未收敛证据，结论必须标记为 fail 并生成纠偏 backlog item
+      decision_record_template:
+        fields:
+          - review_id
+          - reviewed_at_utc
+          - baseline_run_ids
+          - evidence_paths
+          - verdict
+          - rationale
+          - follow_up_actions
+        verdict_enum: ["pass", "fail", "defer"]
+      on_pass_actions:
+        - 将 `AB-024` 状态从 `todo` 更新为 `in_progress`
+        - 在 `docs/BACKLOG.yaml` 记录 `activation_review_id` 与 `activation_date`
+        - 按 `execution_sequence` 启动执行，不得跳步
+    execution_sequence:
+      - "S1: strict pair identity validation"
+      - "S2: cross-leg freshness and timestamp alignment gate"
+      - "S3: paper fill simulation bias recalibration"
+      - "S4: bundle non-atomic exposure quantification and mitigation"
+      - "S5: candidate coverage improvement and miss-rate guard"
     scope:
       - Enforce strict complement-leg identity validation (avoid relying on first-two-token heuristic)
       - Tighten cross-leg freshness and timestamp alignment constraints for opportunity decisions
@@ -756,7 +790,7 @@ items:
   - id: AB-035
     title: Fix complement forced-exit edge contract for de-risk sell paths
     priority: P0
-    status: todo
+    status: done
     type: reliability
     dependencies: [AB-034]
     scope:
@@ -775,7 +809,7 @@ items:
   - id: AB-036
     title: Persist complement/closeout positions and recover state after restart
     priority: P0
-    status: todo
+    status: done
     type: reliability
     dependencies: [AB-035]
     scope:
@@ -793,7 +827,7 @@ items:
   - id: AB-037
     title: Add unbalanced-leg repair workflow for complement bundle fills
     priority: P0
-    status: todo
+    status: done
     type: reliability
     dependencies: [AB-035]
     scope:
@@ -811,7 +845,7 @@ items:
   - id: AB-038
     title: Add integration regression suite for exit-recovery-capital recycle path
     priority: P0
-    status: todo
+    status: done
     type: reliability
     dependencies: [AB-036, AB-037]
     scope:
@@ -829,7 +863,7 @@ items:
   - id: AB-039
     title: Continue orchestrator decoupling for monitor/recovery workflows
     priority: P1
-    status: todo
+    status: done
     type: architecture
     dependencies: [AB-038]
     scope:
@@ -847,7 +881,7 @@ items:
   - id: AB-040
     title: Harden paper trading profit-efficiency and capital utilization reporting
     priority: P1
-    status: todo
+    status: done
     type: reliability
     dependencies: [AB-038]
     scope:
@@ -865,7 +899,7 @@ items:
   - id: AB-041
     title: Prepare AB-024 activation gate and evidence package
     priority: P1
-    status: todo
+    status: done
     type: reliability
     dependencies: [AB-038]
     scope:

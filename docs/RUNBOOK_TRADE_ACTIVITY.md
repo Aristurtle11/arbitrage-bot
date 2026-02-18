@@ -18,7 +18,18 @@ scripts/report-trade-activity.sh --input data/smoke_events.jsonl
 scripts/report-trade-activity.sh \
   --input data/smoke_events.jsonl \
   --run-id <run_id> \
+  --initial-capital 50 \
   --json-output data/verify/trade_activity_report.json
+```
+
+按 `run_id` + `compare_run_id` 对比策略收益效率：
+```bash
+scripts/report-trade-activity.sh \
+  --input data/smoke_events.jsonl \
+  --run-id <baseline_run_id> \
+  --compare-run-id <candidate_run_id> \
+  --initial-capital 50 \
+  --json-output data/verify/trade_activity_compare.json
 ```
 
 ## Smoke Procedure (Sample Input)
@@ -41,6 +52,10 @@ rg -n '^execution_events=' data/verify/trade_activity_report.txt
 rg -n '"execution_events"' data/verify/trade_activity_report.json
 rg -n '"fill_ratio"' data/verify/trade_activity_report.json
 rg -n '"reject_ratio"' data/verify/trade_activity_report.json
+rg -n '"execution_efficiency"' data/verify/trade_activity_report.json
+rg -n '"turnover_ratio"' data/verify/trade_activity_report.json
+rg -n '"strategy_breakdown"' data/verify/trade_activity_report.json
+rg -n '"strategy_exit_trigger_breakdown"' data/verify/trade_activity_report.json
 ```
 
 ## Output Fields (Core)
@@ -49,6 +64,11 @@ rg -n '"reject_ratio"' data/verify/trade_activity_report.json
 - 执行质量：`fill_ratio/reject_ratio/cancel_expired_ratio`
 - 错误分类：`risk_rejections/execution_failures` + `execution_error_code_breakdown`
 - PnL 聚合：`pnl_estimate_total/pnl_estimate_avg_terminal`
+- 资金效率：`terminal_buy_notional/terminal_sell_notional/gross_traded_notional/turnover_ratio/capital_recycle_ratio`
+- 资金利用率：`peak_open_capital_notional/avg_open_capital_notional/peak_capital_utilization_ratio/avg_capital_utilization_ratio`
+- 持仓时长：`hold_matched_size_total/hold_duration_avg_ms/hold_duration_avg_sec`
+- 拆分视图：`strategy_breakdown` 与 `strategy_exit_trigger_breakdown`（按策略/退出触发统计收益效率）
+- 运行对比：`run_strategy_comparison`（当指定 `--run-id` + `--compare-run-id` 时输出）
 
 ## Mode Notes
 - `low-latency`：默认只保留终态执行事件（`filled/cancelled/rejected/expired`），报告更偏向运行级统计。

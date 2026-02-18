@@ -12,7 +12,7 @@
 - 当前已补充按 `market slug` 自动订阅能力：运行时可解析全部 outcome token ids（`AB-012`）。
 - 当前 process stage 已重排为质量优先：先过数据正确性闸门（`AB-013`），再推进策略与 paper 执行（`AB-003/AB-004`），云端观测基线（`AB-014`）后置到 near-live 阶段。
 - 当前架构整改优先通道（`PS-4A`）已完成：`R-001..R-006`（`AB-028..AB-033`）全部收敛，主链路边界与契约风险已按计划收口。
-- 当前最高优先级已切换到模型硬化通道（`PS-5B`）：见 `MODEL_HARDENING_PRIORITY_PLAN.md`（`M-001..M-007` / `AB-035..AB-041`）。
+- 当前模型硬化通道（`PS-5B`）已收敛完成：见 `MODEL_HARDENING_PRIORITY_PLAN.md`（`M-001..M-007` / `AB-035..AB-041`）。
 - 当前套利实施基线（`PS-5`）已具备继续验证条件，但后续增量 MUST 先通过 `PS-5B` Must 项收敛。
 - 当前已落地数据正确性闸门基线（`AB-013`）：normalizer 语义校验 + `data_integrity_error` 分类日志 + replay 确定性测试 + 抽样对照流程。
 - 当前已收紧时间语义约束：`ts_event_ms` 必须来自上游 timestamp，缺失/非法将按 `invalid_ts_event_ms` 拒绝并丢弃消息。
@@ -43,9 +43,9 @@
 - 当前 PS-4 执行进度：`AB-015/AB-016/AB-017/AB-018` 已完成。
 - 当前 PS-4A 执行进度：`AB-028/AB-029/AB-030/AB-031/AB-032/AB-033` 全部完成（degraded_mode 契约修复 + Opportunity payload typed contract + app 入口拆分 + `/book` 能力收敛 + 后台任务监督 + dedup 有界化与存储测试基线补齐）。
 - 当前 PS-5 执行进度：`AB-020/AB-021/AB-022/AB-023/AB-025/AB-026/AB-027/AB-034` 已完成，后续增量工作可在当前基线上继续推进。
-- 当前 PS-5B 执行进度：`AB-035..AB-041` 已建档并设为最高优先级，按 `Must -> Should` 顺序推进。
+- 当前 PS-5B 执行进度：`AB-035/AB-036/AB-037/AB-038/AB-039/AB-040/AB-041` 全部完成（去风险退出负边际可执行 + monitor 持仓快照持久化/重启恢复 + 不平衡腿自动修复/冻结 fail-safe + 退出触发/重启恢复/资金回笼组合回归门禁 + orchestrator monitor/recovery 子模块解耦 + 外置报告资金效率/利用率/持仓时长与 run-to-run 对比 + AB-024 启动门槛/输入模板/评审模板固化）。
 - 当前已登记 post-paper 策略硬化待办（`AB-024`）：互补腿身份校验、跨腿时序约束、paper 成交模型偏差校准、bundle 非原子风险评估与覆盖率改进，计划在 14 天 paper 结果评审后启动。
-- 当前已新增 `AB-041` 作为 `AB-024` 启动准备项：先固化启动门槛与输入产物，再触发 post-paper 硬化执行。
+- 当前 `AB-041` 已完成：`AB-024` 启动门槛、输入产物模板、评审结论模板与 on-pass 动作已固化，可在满足 14-day review 门槛后直接将 `AB-024` 切换为 `in_progress`。
 
 | 成员 | 地位 | 功能 |
 | --- | --- | --- |

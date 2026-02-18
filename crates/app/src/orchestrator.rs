@@ -24,9 +24,10 @@ use engine_strategy::{MarketStateStore, StrategyBuildOptions, StrategyEngine};
 use reqwest::Client;
 use rust_decimal::prelude::ToPrimitive;
 use rust_decimal::Decimal;
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::collections::{HashMap, HashSet};
+use std::path::{Path, PathBuf};
 use std::time::Duration;
 use tokio::sync::mpsc;
 use tokio::task::{JoinHandle, JoinSet};
@@ -35,6 +36,23 @@ use tracing::{debug, info, warn};
 use tracing_appender::non_blocking::WorkerGuard;
 use tracing_subscriber::EnvFilter;
 use uuid::Uuid;
+
+mod monitor_state;
+mod monitor_sync;
+
+use monitor_state::{
+    closeout_state_snapshot_path, complement_state_snapshot_path, load_closeout_positions_state,
+    load_complement_positions_state, persist_closeout_positions_state,
+    persist_complement_positions_state, rebuild_closeout_open_positions,
+    rebuild_complement_open_positions,
+};
+#[cfg(test)]
+use monitor_state::{CloseoutPositionStateSnapshot, ComplementPositionStateSnapshot};
+use monitor_sync::{
+    parse_closeout_pending_order, parse_complement_pending_order, send_closeout_monitor_command,
+    send_complement_monitor_command, summarize_closeout_order_execution,
+    sync_closeout_monitor_with_executions, sync_complement_monitor_with_executions,
+};
 
 const GAMMA_MARKETS_URL: &str = "https://gamma-api.polymarket.com/markets";
 const DEFAULT_DATA_INTEGRITY_ALERT_RATE: f64 = 0.01;
@@ -65,6 +83,11 @@ const DEFAULT_COMPLEMENT_EXIT_TARGET_SUM: &str = "1.0";
 const DEFAULT_COMPLEMENT_EXIT_MAX_HOLD_MS: u64 = 60 * 60 * 1_000;
 const DEFAULT_BACKGROUND_TASK_RESTART_BASE_DELAY_MS: u64 = 500;
 const DEFAULT_BACKGROUND_TASK_RESTART_MAX_DELAY_MS: u64 = 10_000;
+const CLOSEOUT_POSITIONS_SNAPSHOT_SUFFIX: &str = "closeout_positions.json";
+const COMPLEMENT_POSITIONS_SNAPSHOT_SUFFIX: &str = "complement_positions.json";
+const COMPLEMENT_REPAIR_CODE_UNBALANCED_BUY_FILL: &str = "COMPLEMENT_REPAIR_UNBALANCED_BUY_FILL";
+const COMPLEMENT_REPAIR_CODE_UNBALANCED_SELL_FILL: &str = "COMPLEMENT_REPAIR_UNBALANCED_SELL_FILL";
+const COMPLEMENT_REPAIR_CODE_FROZEN_PAIR: &str = "COMPLEMENT_REPAIR_FROZEN_PAIR";
 
 #[derive(Debug, Clone)]
 enum MarketSource {
@@ -374,7 +397,7 @@ struct ComplementPendingOrder {
     pair_end_ts_ms: Option<i64>,
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 struct ComplementTrackedPosition {
     pair_key: String,
     strategy_id: String,
@@ -426,7 +449,7 @@ struct CloseoutPendingOrder {
     closeout_end_ts_ms: i64,
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 struct CloseoutTrackedPosition {
     market_id: String,
     hedge_market_id: String,
@@ -487,9 +510,55 @@ struct ComplementMonitorRuntime {
     join_handle: JoinHandle<()>,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ComplementRepairTrigger {
+    UnbalancedBuyFill,
+    UnbalancedSellFill,
+}
+
+impl ComplementRepairTrigger {
+    fn reason_code(self) -> &'static str {
+        match self {
+            Self::UnbalancedBuyFill => COMPLEMENT_REPAIR_CODE_UNBALANCED_BUY_FILL,
+            Self::UnbalancedSellFill => COMPLEMENT_REPAIR_CODE_UNBALANCED_SELL_FILL,
+        }
+    }
+
+    fn as_str(self) -> &'static str {
+        match self {
+            Self::UnbalancedBuyFill => "unbalanced_buy_fill",
+            Self::UnbalancedSellFill => "unbalanced_sell_fill",
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
+struct ComplementRepairPlan {
+    pair_key: String,
+    strategy_id: String,
+    market_slug: Option<String>,
+    source_opportunity_id: String,
+    exposed_market_id: String,
+    exposed_size: Decimal,
+    reference_price: Decimal,
+    trigger: ComplementRepairTrigger,
+}
+
+#[derive(Debug, Clone)]
+struct ComplementFrozenPairState {
+    pair_key: String,
+    reason_code: String,
+    exposed_market_id: String,
+    remaining_exposed_size: Decimal,
+    source_opportunity_id: String,
+    frozen_ts_ms: i64,
+    terminal_error_code: Option<String>,
+}
+
 #[derive(Debug, Clone)]
 struct ComplementExitSignalMeta {
     trigger: &'static str,
+    force_exit: bool,
     implied_bid_sum: Decimal,
     hold_ms: i64,
     raw_edge_after_fee_bps: i64,
@@ -1095,573 +1164,6 @@ fn complement_pair_key(leg_a_market_id: &str, leg_b_market_id: &str) -> Option<S
     }
 }
 
-fn parse_complement_pending_order(
-    opp: &domain::OpportunityEvent,
-    payload: &OpportunityPayload,
-    fallback_order_size: Decimal,
-) -> Option<ComplementPendingOrder> {
-    if !is_complement_strategy_id(&opp.strategy_id) {
-        return None;
-    }
-
-    if !payload.signal.bundle_legs_present || payload.signal.bundle_legs_invalid_type {
-        return None;
-    }
-    if payload.signal.bundle_legs.len() < 2 {
-        return None;
-    }
-
-    let mut unique_market_ids = Vec::new();
-    let mut leg_entry_prices: HashMap<String, Decimal> = HashMap::new();
-    let mut leg_sizes: Vec<Decimal> = Vec::new();
-    let mut side: Option<ComplementOrderSide> = None;
-    for leg in &payload.signal.bundle_legs {
-        let market_id = leg
-            .market_id
-            .as_deref()
-            .map(str::trim)
-            .filter(|value| !value.is_empty())?
-            .to_string();
-        if unique_market_ids
-            .iter()
-            .all(|value: &String| value != &market_id)
-        {
-            unique_market_ids.push(market_id.clone());
-        }
-
-        let leg_side = leg
-            .side
-            .map(|value| value.as_str())
-            .and_then(ComplementOrderSide::parse)?;
-        match side {
-            Some(existing) if existing != leg_side => return None,
-            Some(_) => {}
-            None => side = Some(leg_side),
-        }
-
-        if let Some(entry_price) = leg.entry_price.filter(|value| *value > Decimal::ZERO) {
-            leg_entry_prices.insert(market_id.clone(), entry_price);
-        }
-        if let Some(suggested_size) = leg.suggested_size.filter(|value| *value > Decimal::ZERO) {
-            leg_sizes.push(suggested_size);
-        }
-    }
-
-    if unique_market_ids.len() < 2 {
-        return None;
-    }
-
-    let leg_a_market_id = unique_market_ids[0].clone();
-    let leg_b_market_id = unique_market_ids[1].clone();
-    let pair_key = complement_pair_key(&leg_a_market_id, &leg_b_market_id)?;
-    let side = side?;
-
-    let leg_a_entry_price = leg_entry_prices
-        .get(&leg_a_market_id)
-        .copied()
-        .filter(|value| *value > Decimal::ZERO)?;
-    let leg_b_entry_price = leg_entry_prices
-        .get(&leg_b_market_id)
-        .copied()
-        .filter(|value| *value > Decimal::ZERO)?;
-
-    let order_size = leg_sizes
-        .into_iter()
-        .fold(fallback_order_size, |acc, size| acc.min(size))
-        .min(fallback_order_size);
-    if order_size <= Decimal::ZERO {
-        return None;
-    }
-
-    let pair_end_ts_ms = payload.pair.end_ts_ms.or_else(|| {
-        let leg_a_end = payload
-            .runtime
-            .active_market_end_ts_ms
-            .get(leg_a_market_id.as_str())
-            .copied();
-        let leg_b_end = payload
-            .runtime
-            .active_market_end_ts_ms
-            .get(leg_b_market_id.as_str())
-            .copied();
-        match (leg_a_end, leg_b_end) {
-            (Some(a), Some(b)) => Some(a.min(b)),
-            (Some(a), None) => Some(a),
-            (None, Some(b)) => Some(b),
-            (None, None) => None,
-        }
-    });
-
-    Some(ComplementPendingOrder {
-        pair_key,
-        strategy_id: opp.strategy_id.clone(),
-        market_slug: extract_market_slug_from_payload(payload),
-        side,
-        leg_a_market_id,
-        leg_b_market_id,
-        leg_a_entry_price,
-        leg_b_entry_price,
-        order_size,
-        pair_end_ts_ms,
-    })
-}
-
-fn parse_closeout_pending_order(
-    opp: &domain::OpportunityEvent,
-    payload: &OpportunityPayload,
-    fallback_order_size: Decimal,
-) -> Option<CloseoutPendingOrder> {
-    if opp.strategy_id.trim() != "closeout_prob_v1" {
-        return None;
-    }
-
-    if payload.signal.bundle_legs_present {
-        return None;
-    }
-
-    let side = payload
-        .signal
-        .side
-        .map(|side| match side {
-            OpportunitySide::Buy => "buy",
-            OpportunitySide::Sell => "sell",
-        })
-        .and_then(CloseoutOrderSide::parse)
-        .unwrap_or(CloseoutOrderSide::Buy);
-    let entry_price = payload
-        .signal
-        .entry_price
-        .filter(|value| *value > Decimal::ZERO)?;
-    let order_size = payload
-        .signal
-        .suggested_size
-        .filter(|value| *value > Decimal::ZERO)
-        .map(|value| value.min(fallback_order_size))
-        .unwrap_or(fallback_order_size);
-    if order_size <= Decimal::ZERO {
-        return None;
-    }
-
-    let hedge_market_id = payload.pair.hedge_market_id.clone()?;
-    let closeout_end_ts_ms = payload.pair.end_ts_ms.filter(|value| *value > 0)?;
-
-    Some(CloseoutPendingOrder {
-        market_id: opp.market_id.clone(),
-        hedge_market_id,
-        strategy_id: opp.strategy_id.clone(),
-        market_slug: extract_market_slug_from_payload(payload),
-        side,
-        entry_price,
-        order_size,
-        closeout_end_ts_ms,
-    })
-}
-
-#[derive(Debug, Default)]
-struct CloseoutOrderExecutionSummary {
-    filled_size: Decimal,
-    avg_fill_price: Option<Decimal>,
-    terminal_status: Option<domain::ExecutionStatus>,
-}
-
-fn summarize_closeout_order_execution(
-    executions: &[domain::ExecutionEvent],
-    order_id: &str,
-) -> CloseoutOrderExecutionSummary {
-    let mut summary = CloseoutOrderExecutionSummary::default();
-    let mut terminal_ts_ms: Option<i64> = None;
-
-    for exec in executions.iter().filter(|exec| exec.order_id == order_id) {
-        if exec.filled_size > summary.filled_size {
-            summary.filled_size = exec.filled_size;
-            summary.avg_fill_price = exec.avg_fill_price;
-        } else if exec.filled_size == summary.filled_size
-            && summary.avg_fill_price.is_none()
-            && exec.avg_fill_price.is_some()
-        {
-            summary.avg_fill_price = exec.avg_fill_price;
-        }
-
-        if matches!(
-            exec.status,
-            domain::ExecutionStatus::Filled
-                | domain::ExecutionStatus::Cancelled
-                | domain::ExecutionStatus::Rejected
-                | domain::ExecutionStatus::Expired
-        ) {
-            let should_replace = terminal_ts_ms
-                .map(|value| exec.ts_execution_ms >= value)
-                .unwrap_or(true);
-            if should_replace {
-                terminal_ts_ms = Some(exec.ts_execution_ms);
-                summary.terminal_status = Some(exec.status.clone());
-            }
-        }
-    }
-
-    summary
-}
-
-async fn send_closeout_monitor_command(
-    run_id: &str,
-    command_tx: Option<&mpsc::Sender<CloseoutMonitorCommand>>,
-    command: CloseoutMonitorCommand,
-) {
-    let Some(tx) = command_tx else {
-        return;
-    };
-
-    if let Err(err) = tx.send(command).await {
-        warn!(
-            event_name = "closeout_monitor_command_send_failed",
-            run_id = %run_id,
-            error = %err,
-            "closeout_monitor_command_send_failed"
-        );
-    }
-}
-
-fn summarize_complement_leg_execution(
-    executions: &[domain::ExecutionEvent],
-    opportunity_id: &str,
-    market_id: &str,
-) -> CloseoutOrderExecutionSummary {
-    let mut summary = CloseoutOrderExecutionSummary::default();
-    let mut terminal_ts_ms: Option<i64> = None;
-    let bundle_order_prefix = format!("order-{opportunity_id}:leg-");
-    let bundle_order_suffix = format!(":{market_id}");
-    let single_order_id = format!("order-{opportunity_id}");
-
-    for exec in executions {
-        let bundle_match = exec.order_id.starts_with(&bundle_order_prefix)
-            && exec.order_id.ends_with(&bundle_order_suffix);
-        let single_match = exec.order_id == single_order_id && exec.market_id == market_id;
-        if !bundle_match && !single_match {
-            continue;
-        }
-
-        if exec.filled_size > summary.filled_size {
-            summary.filled_size = exec.filled_size;
-            summary.avg_fill_price = exec.avg_fill_price;
-        } else if exec.filled_size == summary.filled_size
-            && summary.avg_fill_price.is_none()
-            && exec.avg_fill_price.is_some()
-        {
-            summary.avg_fill_price = exec.avg_fill_price;
-        }
-
-        if matches!(
-            exec.status,
-            domain::ExecutionStatus::Filled
-                | domain::ExecutionStatus::Cancelled
-                | domain::ExecutionStatus::Rejected
-                | domain::ExecutionStatus::Expired
-        ) {
-            let should_replace = terminal_ts_ms
-                .map(|value| exec.ts_execution_ms >= value)
-                .unwrap_or(true);
-            if should_replace {
-                terminal_ts_ms = Some(exec.ts_execution_ms);
-                summary.terminal_status = Some(exec.status.clone());
-            }
-        }
-    }
-
-    summary
-}
-
-async fn send_complement_monitor_command(
-    run_id: &str,
-    command_tx: Option<&mpsc::Sender<ComplementMonitorCommand>>,
-    command: ComplementMonitorCommand,
-) {
-    let Some(tx) = command_tx else {
-        return;
-    };
-
-    if let Err(err) = tx.send(command).await {
-        warn!(
-            event_name = "complement_monitor_command_send_failed",
-            run_id = %run_id,
-            error = %err,
-            "complement_monitor_command_send_failed"
-        );
-    }
-}
-
-fn upsert_complement_open_position(
-    open_positions: &mut HashMap<String, Decimal>,
-    pair_key: &str,
-    filled_size: Decimal,
-) {
-    if filled_size <= Decimal::ZERO {
-        return;
-    }
-    let entry = open_positions
-        .entry(pair_key.to_string())
-        .or_insert(Decimal::ZERO);
-    *entry += filled_size;
-}
-
-fn reduce_complement_open_position(
-    open_positions: &mut HashMap<String, Decimal>,
-    pair_key: &str,
-    filled_size: Decimal,
-) {
-    if filled_size <= Decimal::ZERO {
-        return;
-    }
-    let Some(entry) = open_positions.get_mut(pair_key) else {
-        return;
-    };
-    *entry = (*entry - filled_size).max(Decimal::ZERO);
-    if *entry <= Decimal::ZERO {
-        open_positions.remove(pair_key);
-    }
-}
-
-async fn sync_complement_monitor_with_executions(
-    run_id: &str,
-    executions: &[domain::ExecutionEvent],
-    opportunity_id: &str,
-    pending: &ComplementPendingOrder,
-    open_positions: &mut HashMap<String, Decimal>,
-    monitor_command_tx: Option<&mpsc::Sender<ComplementMonitorCommand>>,
-) {
-    let leg_a_summary =
-        summarize_complement_leg_execution(executions, opportunity_id, &pending.leg_a_market_id);
-    let leg_b_summary =
-        summarize_complement_leg_execution(executions, opportunity_id, &pending.leg_b_market_id);
-    let paired_filled_size = leg_a_summary
-        .filled_size
-        .min(leg_b_summary.filled_size)
-        .min(pending.order_size);
-
-    match pending.side {
-        ComplementOrderSide::Buy => {
-            if paired_filled_size <= Decimal::ZERO {
-                return;
-            }
-            if leg_a_summary.filled_size != leg_b_summary.filled_size {
-                warn!(
-                    event_name = "complement_monitor_unbalanced_buy_fill",
-                    run_id = %run_id,
-                    pair_key = %pending.pair_key,
-                    leg_a_market_id = %pending.leg_a_market_id,
-                    leg_b_market_id = %pending.leg_b_market_id,
-                    leg_a_filled_size = %leg_a_summary.filled_size,
-                    leg_b_filled_size = %leg_b_summary.filled_size,
-                    paired_filled_size = %paired_filled_size,
-                    "complement_monitor_unbalanced_buy_fill"
-                );
-            }
-
-            let leg_a_entry_price = leg_a_summary
-                .avg_fill_price
-                .unwrap_or(pending.leg_a_entry_price);
-            let leg_b_entry_price = leg_b_summary
-                .avg_fill_price
-                .unwrap_or(pending.leg_b_entry_price);
-            let entry_cost = leg_a_entry_price + leg_b_entry_price;
-            if entry_cost <= Decimal::ZERO {
-                return;
-            }
-
-            upsert_complement_open_position(open_positions, &pending.pair_key, paired_filled_size);
-            send_complement_monitor_command(
-                run_id,
-                monitor_command_tx,
-                ComplementMonitorCommand::RegisterBuyFill {
-                    pair_key: pending.pair_key.clone(),
-                    strategy_id: pending.strategy_id.clone(),
-                    market_slug: pending.market_slug.clone(),
-                    leg_a_market_id: pending.leg_a_market_id.clone(),
-                    leg_b_market_id: pending.leg_b_market_id.clone(),
-                    entry_cost,
-                    filled_size: paired_filled_size,
-                    opened_ts_ms: domain::now_ms(),
-                    pair_end_ts_ms: pending.pair_end_ts_ms,
-                },
-            )
-            .await;
-        }
-        ComplementOrderSide::Sell => {
-            if paired_filled_size > Decimal::ZERO {
-                if leg_a_summary.filled_size != leg_b_summary.filled_size {
-                    warn!(
-                        event_name = "complement_monitor_unbalanced_sell_fill",
-                        run_id = %run_id,
-                        pair_key = %pending.pair_key,
-                        leg_a_market_id = %pending.leg_a_market_id,
-                        leg_b_market_id = %pending.leg_b_market_id,
-                        leg_a_filled_size = %leg_a_summary.filled_size,
-                        leg_b_filled_size = %leg_b_summary.filled_size,
-                        paired_filled_size = %paired_filled_size,
-                        "complement_monitor_unbalanced_sell_fill"
-                    );
-                }
-                reduce_complement_open_position(
-                    open_positions,
-                    &pending.pair_key,
-                    paired_filled_size,
-                );
-                send_complement_monitor_command(
-                    run_id,
-                    monitor_command_tx,
-                    ComplementMonitorCommand::ApplySellFill {
-                        pair_key: pending.pair_key.clone(),
-                        filled_size: paired_filled_size,
-                    },
-                )
-                .await;
-                return;
-            }
-
-            let has_terminal_unfilled = matches!(
-                leg_a_summary.terminal_status,
-                Some(
-                    domain::ExecutionStatus::Cancelled
-                        | domain::ExecutionStatus::Expired
-                        | domain::ExecutionStatus::Rejected
-                )
-            ) || matches!(
-                leg_b_summary.terminal_status,
-                Some(
-                    domain::ExecutionStatus::Cancelled
-                        | domain::ExecutionStatus::Expired
-                        | domain::ExecutionStatus::Rejected
-                )
-            );
-            if has_terminal_unfilled {
-                send_complement_monitor_command(
-                    run_id,
-                    monitor_command_tx,
-                    ComplementMonitorCommand::MarkSellUnfilled {
-                        pair_key: pending.pair_key.clone(),
-                    },
-                )
-                .await;
-            }
-        }
-    }
-}
-
-fn upsert_closeout_open_position(
-    open_positions: &mut HashMap<String, Decimal>,
-    market_id: &str,
-    filled_size: Decimal,
-) {
-    if filled_size <= Decimal::ZERO {
-        return;
-    }
-    let entry = open_positions
-        .entry(market_id.to_string())
-        .or_insert(Decimal::ZERO);
-    *entry += filled_size;
-}
-
-fn reduce_closeout_open_position(
-    open_positions: &mut HashMap<String, Decimal>,
-    market_id: &str,
-    filled_size: Decimal,
-) {
-    if filled_size <= Decimal::ZERO {
-        return;
-    }
-    let Some(entry) = open_positions.get_mut(market_id) else {
-        return;
-    };
-    *entry = (*entry - filled_size).max(Decimal::ZERO);
-    if *entry <= Decimal::ZERO {
-        open_positions.remove(market_id);
-    }
-}
-
-async fn sync_closeout_monitor_with_executions(
-    run_id: &str,
-    executions: &[domain::ExecutionEvent],
-    pending_orders: &mut HashMap<String, CloseoutPendingOrder>,
-    open_positions: &mut HashMap<String, Decimal>,
-    monitor_command_tx: Option<&mpsc::Sender<CloseoutMonitorCommand>>,
-) {
-    let mut order_ids = HashSet::new();
-    for exec in executions {
-        order_ids.insert(exec.order_id.clone());
-    }
-
-    for order_id in order_ids {
-        let Some(pending) = pending_orders.remove(&order_id) else {
-            continue;
-        };
-        let summary = summarize_closeout_order_execution(executions, &order_id);
-        let is_terminal = summary.terminal_status.is_some();
-        if !is_terminal && summary.filled_size <= Decimal::ZERO {
-            pending_orders.insert(order_id, pending);
-            continue;
-        }
-
-        match pending.side {
-            CloseoutOrderSide::Buy => {
-                if summary.filled_size <= Decimal::ZERO {
-                    continue;
-                }
-                let filled = summary.filled_size.min(pending.order_size);
-                let entry_price = summary.avg_fill_price.unwrap_or(pending.entry_price);
-                upsert_closeout_open_position(open_positions, &pending.market_id, filled);
-                send_closeout_monitor_command(
-                    run_id,
-                    monitor_command_tx,
-                    CloseoutMonitorCommand::RegisterBuyFill {
-                        market_id: pending.market_id,
-                        hedge_market_id: pending.hedge_market_id,
-                        strategy_id: pending.strategy_id,
-                        market_slug: pending.market_slug,
-                        entry_price,
-                        filled_size: filled,
-                        opened_ts_ms: domain::now_ms(),
-                        closeout_end_ts_ms: pending.closeout_end_ts_ms,
-                    },
-                )
-                .await;
-            }
-            CloseoutOrderSide::Sell => {
-                if summary.filled_size > Decimal::ZERO {
-                    let filled = summary.filled_size.min(pending.order_size);
-                    reduce_closeout_open_position(open_positions, &pending.market_id, filled);
-                    send_closeout_monitor_command(
-                        run_id,
-                        monitor_command_tx,
-                        CloseoutMonitorCommand::ApplySellFill {
-                            market_id: pending.market_id,
-                            filled_size: filled,
-                        },
-                    )
-                    .await;
-                    continue;
-                }
-
-                if matches!(
-                    summary.terminal_status,
-                    Some(
-                        domain::ExecutionStatus::Cancelled
-                            | domain::ExecutionStatus::Expired
-                            | domain::ExecutionStatus::Rejected
-                    )
-                ) {
-                    send_closeout_monitor_command(
-                        run_id,
-                        monitor_command_tx,
-                        CloseoutMonitorCommand::MarkSellUnfilled {
-                            market_id: pending.market_id,
-                        },
-                    )
-                    .await;
-                }
-            }
-        }
-    }
-}
-
 async fn recv_candidate_snapshot(
     task: &mut Option<CandidateScannerRuntime>,
 ) -> Option<ComplementScanSnapshot> {
@@ -1838,14 +1340,14 @@ fn build_complement_monitor_exit_opportunity(
         .to_i64()
         .unwrap_or(0);
     let raw_edge_after_fee_bps = gross_edge_bps - policy.fee_bps;
-    let effective_edge_after_fee_bps = raw_edge_after_fee_bps.max(1);
+    let force_exit = matches!(trigger, "market_end" | "max_hold");
 
     let opportunity = domain::OpportunityEvent {
         opportunity_id: format!("{}-monitor-exit-{opportunity_seq}", position.strategy_id),
         run_id: run_id.to_string(),
         strategy_id: position.strategy_id.clone(),
         market_id: position.leg_a_market_id.clone(),
-        edge_bps: effective_edge_after_fee_bps,
+        edge_bps: raw_edge_after_fee_bps,
         confidence: Decimal::new(90, 2),
         reason: format!(
             "complement-monitor exit trigger={} implied_bid_sum={} target_sum={} entry_cost={} raw_edge_after_fee={}bps",
@@ -1880,10 +1382,11 @@ fn build_complement_monitor_exit_opportunity(
             },
             "signal": {
                 "side": "sell",
+                "force_exit": force_exit,
                 "entry_price": leg_a_book.best_bid,
                 "target_price": policy.exit_target_sum,
                 "gross_edge_bps": gross_edge_bps,
-                "edge_after_fee_bps": effective_edge_after_fee_bps,
+                "edge_after_fee_bps": raw_edge_after_fee_bps,
                 "suggested_size": position.remaining_size,
                 "ttl_ms": 2_000,
                 "bundle_legs": [
@@ -1892,7 +1395,7 @@ fn build_complement_monitor_exit_opportunity(
                         "side": "sell",
                         "entry_price": leg_a_book.best_bid,
                         "gross_edge_bps": gross_edge_bps,
-                        "edge_after_fee_bps": effective_edge_after_fee_bps,
+                        "edge_after_fee_bps": raw_edge_after_fee_bps,
                         "suggested_size": position.remaining_size,
                         "ttl_ms": 2_000,
                         "market_snapshot": {
@@ -1907,7 +1410,7 @@ fn build_complement_monitor_exit_opportunity(
                         "side": "sell",
                         "entry_price": leg_b_book.best_bid,
                         "gross_edge_bps": gross_edge_bps,
-                        "edge_after_fee_bps": effective_edge_after_fee_bps,
+                        "edge_after_fee_bps": raw_edge_after_fee_bps,
                         "suggested_size": position.remaining_size,
                         "ttl_ms": 2_000,
                         "market_snapshot": {
@@ -1923,6 +1426,7 @@ fn build_complement_monitor_exit_opportunity(
                 "fee_bps": policy.fee_bps,
                 "exit_target_sum": policy.exit_target_sum,
                 "exit_max_hold_ms": policy.exit_max_hold_ms,
+                "force_exit": force_exit,
                 "raw_edge_after_fee_bps": raw_edge_after_fee_bps,
                 "monitor_poll_interval_ms": COMPLEMENT_MONITOR_POLL_INTERVAL_MS,
             },
@@ -1938,6 +1442,7 @@ fn build_complement_monitor_exit_opportunity(
         opportunity,
         ComplementExitSignalMeta {
             trigger,
+            force_exit,
             implied_bid_sum,
             hold_ms,
             raw_edge_after_fee_bps,
@@ -1948,7 +1453,7 @@ fn build_complement_monitor_exit_opportunity(
 fn apply_complement_monitor_command(
     positions: &mut HashMap<String, ComplementTrackedPosition>,
     command: ComplementMonitorCommand,
-) {
+) -> bool {
     match command {
         ComplementMonitorCommand::RegisterBuyFill {
             pair_key,
@@ -1962,7 +1467,7 @@ fn apply_complement_monitor_command(
             pair_end_ts_ms,
         } => {
             if filled_size <= Decimal::ZERO || entry_cost <= Decimal::ZERO {
-                return;
+                return false;
             }
 
             let next =
@@ -1997,18 +1502,24 @@ fn apply_complement_monitor_command(
             next.opened_ts_ms = opened_ts_ms;
             next.pair_end_ts_ms = pair_end_ts_ms;
             next.pending_exit = false;
+            true
         }
         ComplementMonitorCommand::MarkSellPending { pair_key } => {
             if let Some(position) = positions.get_mut(&pair_key) {
+                if position.pending_exit {
+                    return false;
+                }
                 position.pending_exit = true;
+                return true;
             }
+            false
         }
         ComplementMonitorCommand::ApplySellFill {
             pair_key,
             filled_size,
         } => {
             if filled_size <= Decimal::ZERO {
-                return;
+                return false;
             }
             if let Some(position) = positions.get_mut(&pair_key) {
                 position.remaining_size =
@@ -2017,14 +1528,21 @@ fn apply_complement_monitor_command(
                 if position.remaining_size <= Decimal::ZERO {
                     positions.remove(&pair_key);
                 }
+                return true;
             }
+            false
         }
         ComplementMonitorCommand::MarkSellUnfilled { pair_key } => {
             if let Some(position) = positions.get_mut(&pair_key) {
+                if !position.pending_exit {
+                    return false;
+                }
                 position.pending_exit = false;
+                return true;
             }
+            false
         }
-        ComplementMonitorCommand::Shutdown => {}
+        ComplementMonitorCommand::Shutdown => false,
     }
 }
 
@@ -2032,23 +1550,44 @@ fn spawn_complement_position_monitor(
     run_id: String,
     rest_url: String,
     request_timeout_ms: u64,
-    fee_bps: i64,
-    exit_target_sum: Decimal,
-    exit_max_hold_ms: u64,
+    exit_policy: ComplementExitPolicy,
+    snapshot_path: PathBuf,
+    initial_positions: Option<HashMap<String, ComplementTrackedPosition>>,
 ) -> ComplementMonitorRuntime {
     let (command_tx, mut command_rx) = mpsc::channel(COMPLEMENT_MONITOR_COMMAND_BUFFER);
     let (opportunity_tx, opportunity_rx) = mpsc::channel(COMPLEMENT_MONITOR_OPPORTUNITY_BUFFER);
     let join_handle = tokio::spawn(async move {
         let client = Client::new();
-        let mut positions: HashMap<String, ComplementTrackedPosition> = HashMap::new();
+        let mut positions: HashMap<String, ComplementTrackedPosition> = match initial_positions {
+            Some(positions) => {
+                info!(
+                    event_name = "complement_state_recovery_loaded",
+                    run_id = %run_id,
+                    phase = "startup_cached",
+                    snapshot_path = %snapshot_path.display(),
+                    snapshot_found = true,
+                    loaded_records = positions.len(),
+                    restored_positions = positions.len(),
+                    skipped_invalid = 0usize,
+                    skipped_duplicate = 0usize,
+                    pending_reset = 0usize,
+                    "complement_state_recovery_loaded"
+                );
+                positions
+            }
+            None => {
+                load_complement_positions_state(&run_id, snapshot_path.as_path(), "monitor_restart")
+                    .await
+            }
+        };
         let mut next_opportunity_seq = 1_u64;
 
         info!(
             event_name = "complement_monitor_started",
             run_id = %run_id,
             poll_interval_ms = COMPLEMENT_MONITOR_POLL_INTERVAL_MS,
-            exit_target_sum = %exit_target_sum,
-            exit_max_hold_ms,
+            exit_target_sum = %exit_policy.exit_target_sum,
+            exit_max_hold_ms = exit_policy.exit_max_hold_ms,
             "complement_monitor_started"
         );
 
@@ -2072,7 +1611,24 @@ fn spawn_complement_position_monitor(
                         );
                         break;
                     }
-                    apply_complement_monitor_command(&mut positions, command);
+                    if apply_complement_monitor_command(&mut positions, command) {
+                        if let Err(err) = persist_complement_positions_state(
+                            snapshot_path.as_path(),
+                            &run_id,
+                            &positions,
+                        )
+                        .await
+                        {
+                            warn!(
+                                event_name = "complement_state_persist_failed",
+                                run_id = %run_id,
+                                snapshot_path = %snapshot_path.display(),
+                                tracked_positions = positions.len(),
+                                error = %err,
+                                "complement_state_persist_failed"
+                            );
+                        }
+                    }
                 }
                 _ = sleep(Duration::from_millis(COMPLEMENT_MONITOR_POLL_INTERVAL_MS)) => {
                     if positions.is_empty() {
@@ -2139,11 +1695,7 @@ fn spawn_complement_position_monitor(
                             &position,
                             &leg_a_book,
                             &leg_b_book,
-                            ComplementExitPolicy {
-                                fee_bps,
-                                exit_target_sum,
-                                exit_max_hold_ms,
-                            },
+                            exit_policy,
                             next_opportunity_seq,
                             now_ms,
                         ) else {
@@ -2158,6 +1710,22 @@ fn spawn_complement_position_monitor(
                         if let Some(tracked) = positions.get_mut(&pair_key) {
                             tracked.pending_exit = true;
                         }
+                        if let Err(err) = persist_complement_positions_state(
+                            snapshot_path.as_path(),
+                            &run_id,
+                            &positions,
+                        )
+                        .await
+                        {
+                            warn!(
+                                event_name = "complement_state_persist_failed",
+                                run_id = %run_id,
+                                snapshot_path = %snapshot_path.display(),
+                                tracked_positions = positions.len(),
+                                error = %err,
+                                "complement_state_persist_failed"
+                            );
+                        }
 
                         info!(
                             event_name = "complement_monitor_exit_signal_emitted",
@@ -2166,6 +1734,7 @@ fn spawn_complement_position_monitor(
                             strategy_id = %position.strategy_id,
                             market_slug = ?position.market_slug,
                             trigger = signal_meta.trigger,
+                            force_exit = signal_meta.force_exit,
                             implied_bid_sum = %signal_meta.implied_bid_sum.round_dp(6),
                             entry_cost = %position.entry_cost.round_dp(6),
                             remaining_size = %position.remaining_size,
@@ -2313,7 +1882,7 @@ fn build_closeout_monitor_exit_opportunity(
 fn apply_closeout_monitor_command(
     positions: &mut HashMap<String, CloseoutTrackedPosition>,
     command: CloseoutMonitorCommand,
-) {
+) -> bool {
     match command {
         CloseoutMonitorCommand::RegisterBuyFill {
             market_id,
@@ -2326,7 +1895,7 @@ fn apply_closeout_monitor_command(
             closeout_end_ts_ms,
         } => {
             if filled_size <= Decimal::ZERO || entry_price <= Decimal::ZERO {
-                return;
+                return false;
             }
 
             let next =
@@ -2359,18 +1928,24 @@ fn apply_closeout_monitor_command(
             next.closeout_end_ts_ms = closeout_end_ts_ms;
             next.opened_ts_ms = opened_ts_ms;
             next.pending_exit = false;
+            true
         }
         CloseoutMonitorCommand::MarkSellPending { market_id } => {
             if let Some(position) = positions.get_mut(&market_id) {
+                if position.pending_exit {
+                    return false;
+                }
                 position.pending_exit = true;
+                return true;
             }
+            false
         }
         CloseoutMonitorCommand::ApplySellFill {
             market_id,
             filled_size,
         } => {
             if filled_size <= Decimal::ZERO {
-                return;
+                return false;
             }
             if let Some(position) = positions.get_mut(&market_id) {
                 position.remaining_size =
@@ -2379,14 +1954,21 @@ fn apply_closeout_monitor_command(
                 if position.remaining_size <= Decimal::ZERO {
                     positions.remove(&market_id);
                 }
+                return true;
             }
+            false
         }
         CloseoutMonitorCommand::MarkSellUnfilled { market_id } => {
             if let Some(position) = positions.get_mut(&market_id) {
+                if !position.pending_exit {
+                    return false;
+                }
                 position.pending_exit = false;
+                return true;
             }
+            false
         }
-        CloseoutMonitorCommand::Shutdown => {}
+        CloseoutMonitorCommand::Shutdown => false,
     }
 }
 
@@ -2395,12 +1977,35 @@ fn spawn_closeout_position_monitor(
     rest_url: String,
     request_timeout_ms: u64,
     fee_bps: i64,
+    snapshot_path: PathBuf,
+    initial_positions: Option<HashMap<String, CloseoutTrackedPosition>>,
 ) -> CloseoutMonitorRuntime {
     let (command_tx, mut command_rx) = mpsc::channel(CLOSEOUT_MONITOR_COMMAND_BUFFER);
     let (opportunity_tx, opportunity_rx) = mpsc::channel(CLOSEOUT_MONITOR_OPPORTUNITY_BUFFER);
     let join_handle = tokio::spawn(async move {
         let client = Client::new();
-        let mut positions: HashMap<String, CloseoutTrackedPosition> = HashMap::new();
+        let mut positions: HashMap<String, CloseoutTrackedPosition> = match initial_positions {
+            Some(positions) => {
+                info!(
+                    event_name = "closeout_state_recovery_loaded",
+                    run_id = %run_id,
+                    phase = "startup_cached",
+                    snapshot_path = %snapshot_path.display(),
+                    snapshot_found = true,
+                    loaded_records = positions.len(),
+                    restored_positions = positions.len(),
+                    skipped_invalid = 0usize,
+                    skipped_duplicate = 0usize,
+                    pending_reset = 0usize,
+                    "closeout_state_recovery_loaded"
+                );
+                positions
+            }
+            None => {
+                load_closeout_positions_state(&run_id, snapshot_path.as_path(), "monitor_restart")
+                    .await
+            }
+        };
         let mut next_opportunity_seq = 1_u64;
 
         info!(
@@ -2430,7 +2035,24 @@ fn spawn_closeout_position_monitor(
                         );
                         break;
                     }
-                    apply_closeout_monitor_command(&mut positions, command);
+                    if apply_closeout_monitor_command(&mut positions, command) {
+                        if let Err(err) = persist_closeout_positions_state(
+                            snapshot_path.as_path(),
+                            &run_id,
+                            &positions,
+                        )
+                        .await
+                        {
+                            warn!(
+                                event_name = "closeout_state_persist_failed",
+                                run_id = %run_id,
+                                snapshot_path = %snapshot_path.display(),
+                                tracked_positions = positions.len(),
+                                error = %err,
+                                "closeout_state_persist_failed"
+                            );
+                        }
+                    }
                 }
                 _ = sleep(Duration::from_millis(CLOSEOUT_MONITOR_POLL_INTERVAL_MS)) => {
                     if positions.is_empty() {
@@ -2509,6 +2131,22 @@ fn spawn_closeout_position_monitor(
 
                         if let Some(tracked) = positions.get_mut(&market_id) {
                             tracked.pending_exit = true;
+                        }
+                        if let Err(err) = persist_closeout_positions_state(
+                            snapshot_path.as_path(),
+                            &run_id,
+                            &positions,
+                        )
+                        .await
+                        {
+                            warn!(
+                                event_name = "closeout_state_persist_failed",
+                                run_id = %run_id,
+                                snapshot_path = %snapshot_path.display(),
+                                tracked_positions = positions.len(),
+                                error = %err,
+                                "closeout_state_persist_failed"
+                            );
                         }
 
                         info!(
@@ -2680,6 +2318,259 @@ struct OpportunityProcessState<'a> {
     closeout_pending_orders: &'a mut HashMap<String, CloseoutPendingOrder>,
     closeout_open_positions: &'a mut HashMap<String, Decimal>,
     complement_open_positions: &'a mut HashMap<String, Decimal>,
+    complement_frozen_pairs: &'a mut HashMap<String, ComplementFrozenPairState>,
+}
+
+fn build_complement_repair_opportunity(
+    run_id: &str,
+    plan: &ComplementRepairPlan,
+    repair_order_size: Decimal,
+    attempt: usize,
+) -> domain::OpportunityEvent {
+    let opportunity_id = format!(
+        "complement-repair-{}-{attempt}-{}",
+        plan.source_opportunity_id,
+        Uuid::new_v4().simple()
+    );
+    let bid_size = (repair_order_size * Decimal::new(20, 0)).max(repair_order_size);
+    let edge_after_fee_bps = -1_i64;
+    domain::OpportunityEvent {
+        opportunity_id,
+        run_id: run_id.to_string(),
+        strategy_id: "complement_repair_v1".to_string(),
+        market_id: plan.exposed_market_id.clone(),
+        edge_bps: edge_after_fee_bps,
+        confidence: Decimal::ONE,
+        reason: format!(
+            "complement repair trigger={} pair_key={} exposed_market={} exposed_size={}",
+            plan.trigger.as_str(),
+            plan.pair_key,
+            plan.exposed_market_id,
+            plan.exposed_size
+        ),
+        inputs: serde_json::json!({
+            "strategy_version": "complement_repair_v1",
+            "runtime": {
+                "source": "complement_repair_workflow",
+                "market_slug": plan.market_slug.clone(),
+                "parent_opportunity_id": plan.source_opportunity_id,
+                "repair_attempt": attempt,
+            },
+            "repair": {
+                "pair_key": plan.pair_key,
+                "trigger": plan.trigger.as_str(),
+                "reason_code": plan.trigger.reason_code(),
+                "source_strategy_id": plan.strategy_id,
+                "exposed_market_id": plan.exposed_market_id,
+                "exposed_size": plan.exposed_size,
+            },
+            "signal": {
+                "side": "sell",
+                "force_exit": true,
+                "entry_price": plan.reference_price,
+                "target_price": plan.reference_price,
+                "gross_edge_bps": edge_after_fee_bps,
+                "edge_after_fee_bps": edge_after_fee_bps,
+                "suggested_size": repair_order_size,
+                "ttl_ms": 2_000,
+            },
+            "market_snapshot": {
+                "best_bid": plan.reference_price,
+                "best_ask": plan.reference_price,
+                "bid_size": bid_size,
+                "ask_size": Decimal::ZERO,
+            },
+        }),
+        ts_decision_ms: domain::now_ms(),
+    }
+}
+
+async fn persist_execution_events_for_opportunity(
+    env: &OpportunityProcessEnv<'_>,
+    opp_payload: &OpportunityPayload,
+    executions: &[domain::ExecutionEvent],
+    stats: &mut RunStats,
+) -> Result<()> {
+    for exec in executions {
+        stats.execution_events += 1;
+        let signal_side = extract_signal_side_from_payload(opp_payload);
+        let pair_leg = extract_pair_leg_for_market(opp_payload, &exec.market_id);
+        let option_label =
+            resolve_option_label_for_execution(exec, opp_payload, env.market_option_labels);
+        if env.business_logs_enabled {
+            if matches!(exec.status, domain::ExecutionStatus::Accepted) {
+                info!(
+                    event_name = "paper_order_submitted",
+                    execution_event_id = %exec.execution_event_id,
+                    order_id = %exec.order_id,
+                    status = ?exec.status,
+                    market_id = %exec.market_id,
+                    market_slug = ?exec.market_slug,
+                    signal_side = ?signal_side,
+                    pair_leg = ?pair_leg,
+                    option_label = ?option_label,
+                    "paper_order_submitted"
+                );
+            } else {
+                info!(
+                    event_name = "paper_order_updated",
+                    execution_event_id = %exec.execution_event_id,
+                    order_id = %exec.order_id,
+                    status = ?exec.status,
+                    market_id = %exec.market_id,
+                    market_slug = ?exec.market_slug,
+                    signal_side = ?signal_side,
+                    pair_leg = ?pair_leg,
+                    option_label = ?option_label,
+                    pnl = %exec.pnl_estimate,
+                    "paper_order_updated"
+                );
+            }
+        }
+
+        if env.cfg.run_mode.persist_execution_event(&exec.status) {
+            let mut stored_event = StoredEvent::from_execution(env.run_id, exec);
+            enrich_execution_stored_event_payload(
+                &mut stored_event,
+                signal_side.as_deref(),
+                pair_leg,
+                option_label.as_deref(),
+            );
+            env.store.append(&stored_event).await?;
+            stats.persisted_events += 1;
+        }
+    }
+    Ok(())
+}
+
+async fn execute_complement_repair_plan(
+    env: &OpportunityProcessEnv<'_>,
+    execution: &mut PaperExecutionEngine,
+    risk_guard: &mut RiskGuard,
+    stats: &mut RunStats,
+    plan: &ComplementRepairPlan,
+) -> Result<Option<ComplementFrozenPairState>> {
+    let mut remaining = plan.exposed_size.max(Decimal::ZERO);
+    let mut last_error_code: Option<String> = None;
+    let mut attempt = 1usize;
+    info!(
+        event_name = "complement_repair_requested",
+        run_id = %env.run_id,
+        pair_key = %plan.pair_key,
+        source_opportunity_id = %plan.source_opportunity_id,
+        repair_reason_code = plan.trigger.reason_code(),
+        repair_trigger = plan.trigger.as_str(),
+        exposed_market_id = %plan.exposed_market_id,
+        exposed_size = %plan.exposed_size,
+        "complement_repair_requested"
+    );
+
+    while remaining > Decimal::ZERO {
+        let repair_order_size = remaining.min(env.cfg.order_size);
+        if repair_order_size <= Decimal::ZERO {
+            break;
+        }
+
+        let repair_opp =
+            build_complement_repair_opportunity(env.run_id, plan, repair_order_size, attempt);
+        let repair_payload = repair_opp.typed_payload();
+        stats.opportunities += 1;
+        if env.persist_full_events {
+            env.store
+                .append(&StoredEvent::from_opportunity(env.run_id, &repair_opp))
+                .await?;
+            stats.persisted_events += 1;
+        }
+
+        let risk_check_ts = domain::now_ms();
+        let risk_decision =
+            risk_guard.evaluate(env.risk_cfg, &repair_opp, repair_order_size, risk_check_ts);
+        let repair_executions = match risk_decision {
+            RiskDecision::Allow { order_size } => {
+                let execution_opp = with_single_order_size_override(&repair_opp, order_size);
+                execution
+                    .on_opportunity(&execution_opp, env.execution_ctx)
+                    .await?
+            }
+            RiskDecision::Reject {
+                code,
+                reason,
+                order_size,
+            } => {
+                stats.risk_rejections += 1;
+                warn!(
+                    event_name = "risk_order_rejected",
+                    opportunity_id = %repair_opp.opportunity_id,
+                    market_id = %repair_opp.market_id,
+                    order_size = %order_size,
+                    error_code = code,
+                    reason = %reason,
+                    "risk_order_rejected"
+                );
+                vec![build_risk_rejection_event(
+                    &repair_opp,
+                    order_size,
+                    code,
+                    risk_check_ts,
+                )]
+            }
+        };
+        risk_guard.on_execution_outcome(&repair_executions);
+        persist_execution_events_for_opportunity(env, &repair_payload, &repair_executions, stats)
+            .await?;
+
+        let order_id = format!("order-{}", repair_opp.opportunity_id);
+        let summary = summarize_closeout_order_execution(&repair_executions, &order_id);
+        let filled_size = summary.filled_size.min(repair_order_size);
+        remaining = (remaining - filled_size).max(Decimal::ZERO);
+        if let Some(code) = summary.terminal_error_code.clone() {
+            last_error_code = Some(code);
+        }
+
+        let filled_terminal = matches!(
+            summary.terminal_status,
+            Some(domain::ExecutionStatus::Filled)
+        ) && filled_size >= repair_order_size;
+        if remaining <= Decimal::ZERO {
+            info!(
+                event_name = "complement_repair_completed",
+                run_id = %env.run_id,
+                pair_key = %plan.pair_key,
+                source_opportunity_id = %plan.source_opportunity_id,
+                repair_reason_code = plan.trigger.reason_code(),
+                repair_status = "resolved",
+                attempts = attempt,
+                "complement_repair_completed"
+            );
+            return Ok(None);
+        }
+        if !filled_terminal {
+            break;
+        }
+        attempt = attempt.saturating_add(1);
+    }
+
+    warn!(
+        event_name = "complement_repair_frozen",
+        run_id = %env.run_id,
+        pair_key = %plan.pair_key,
+        source_opportunity_id = %plan.source_opportunity_id,
+        repair_reason_code = plan.trigger.reason_code(),
+        freeze_reason_code = COMPLEMENT_REPAIR_CODE_FROZEN_PAIR,
+        exposed_market_id = %plan.exposed_market_id,
+        remaining_exposed_size = %remaining,
+        terminal_error_code = ?last_error_code,
+        "complement_repair_frozen"
+    );
+    Ok(Some(ComplementFrozenPairState {
+        pair_key: plan.pair_key.clone(),
+        reason_code: COMPLEMENT_REPAIR_CODE_FROZEN_PAIR.to_string(),
+        exposed_market_id: plan.exposed_market_id.clone(),
+        remaining_exposed_size: remaining,
+        source_opportunity_id: plan.source_opportunity_id.clone(),
+        frozen_ts_ms: domain::now_ms(),
+        terminal_error_code: last_error_code,
+    }))
 }
 
 async fn process_opportunity_event(
@@ -2737,6 +2628,30 @@ async fn process_opportunity_event(
             "complement_exit_skipped_no_position"
         );
         return Ok(());
+    }
+    if matches!(
+        pending_complement_order.as_ref().map(|order| order.side),
+        Some(ComplementOrderSide::Buy)
+    ) {
+        if let Some(pending) = pending_complement_order.as_ref() {
+            if let Some(frozen_state) = state.complement_frozen_pairs.get(&pending.pair_key) {
+                warn!(
+                    event_name = "complement_repair_frozen_pair_skipped",
+                    run_id = %env.run_id,
+                    opportunity_id = %opp.opportunity_id,
+                    pair_key = %pending.pair_key,
+                    freeze_reason_code = %frozen_state.reason_code,
+                    frozen_pair_key = %frozen_state.pair_key,
+                    frozen_exposed_market_id = %frozen_state.exposed_market_id,
+                    frozen_remaining_exposed_size = %frozen_state.remaining_exposed_size,
+                    frozen_source_opportunity_id = %frozen_state.source_opportunity_id,
+                    frozen_ts_ms = frozen_state.frozen_ts_ms,
+                    frozen_terminal_error_code = ?frozen_state.terminal_error_code,
+                    "complement_repair_frozen_pair_skipped"
+                );
+                return Ok(());
+            }
+        }
     }
 
     stats.opportunities += 1;
@@ -2883,7 +2798,7 @@ async fn process_opportunity_event(
         )
         .await;
     }
-    if let Some(pending) = pending_complement_order.as_ref() {
+    let complement_repair_plans = if let Some(pending) = pending_complement_order.as_ref() {
         sync_complement_monitor_with_executions(
             env.run_id,
             &executions,
@@ -2892,56 +2807,20 @@ async fn process_opportunity_event(
             state.complement_open_positions,
             env.complement_monitor_command_tx,
         )
-        .await;
-    }
+        .await
+    } else {
+        Vec::new()
+    };
 
-    for exec in executions {
-        stats.execution_events += 1;
-        let signal_side = extract_signal_side_from_payload(&opp_payload);
-        let pair_leg = extract_pair_leg_for_market(&opp_payload, &exec.market_id);
-        let option_label =
-            resolve_option_label_for_execution(&exec, &opp_payload, env.market_option_labels);
-        if env.business_logs_enabled {
-            if matches!(exec.status, domain::ExecutionStatus::Accepted) {
-                info!(
-                    event_name = "paper_order_submitted",
-                    execution_event_id = %exec.execution_event_id,
-                    order_id = %exec.order_id,
-                    status = ?exec.status,
-                    market_id = %exec.market_id,
-                    market_slug = ?exec.market_slug,
-                    signal_side = ?signal_side,
-                    pair_leg = ?pair_leg,
-                    option_label = ?option_label,
-                    "paper_order_submitted"
-                );
-            } else {
-                info!(
-                    event_name = "paper_order_updated",
-                    execution_event_id = %exec.execution_event_id,
-                    order_id = %exec.order_id,
-                    status = ?exec.status,
-                    market_id = %exec.market_id,
-                    market_slug = ?exec.market_slug,
-                    signal_side = ?signal_side,
-                    pair_leg = ?pair_leg,
-                    option_label = ?option_label,
-                    pnl = %exec.pnl_estimate,
-                    "paper_order_updated"
-                );
-            }
-        }
+    persist_execution_events_for_opportunity(env, &opp_payload, &executions, stats).await?;
 
-        if env.cfg.run_mode.persist_execution_event(&exec.status) {
-            let mut stored_event = StoredEvent::from_execution(env.run_id, &exec);
-            enrich_execution_stored_event_payload(
-                &mut stored_event,
-                signal_side.as_deref(),
-                pair_leg,
-                option_label.as_deref(),
-            );
-            env.store.append(&stored_event).await?;
-            stats.persisted_events += 1;
+    for repair_plan in complement_repair_plans {
+        let maybe_frozen =
+            execute_complement_repair_plan(env, execution, risk_guard, stats, &repair_plan).await?;
+        if let Some(frozen_state) = maybe_frozen {
+            state
+                .complement_frozen_pairs
+                .insert(repair_plan.pair_key.clone(), frozen_state);
         }
     }
 
@@ -4726,6 +4605,9 @@ pub async fn run() -> Result<()> {
     let mut closeout_pending_orders: HashMap<String, CloseoutPendingOrder> = HashMap::new();
     let mut closeout_open_positions: HashMap<String, Decimal> = HashMap::new();
     let mut complement_open_positions: HashMap<String, Decimal> = HashMap::new();
+    let mut complement_frozen_pairs: HashMap<String, ComplementFrozenPairState> = HashMap::new();
+    let closeout_state_snapshot_file = closeout_state_snapshot_path(&cfg.output_path);
+    let complement_state_snapshot_file = complement_state_snapshot_path(&cfg.output_path);
 
     if matches!(cfg.source, MarketSource::Polymarket) {
         match cfg.market_select_mode {
@@ -4798,21 +4680,80 @@ pub async fn run() -> Result<()> {
         .iter()
         .any(|strategy_id| is_complement_strategy_id(strategy_id));
     if closeout_strategy_enabled && matches!(cfg.source, MarketSource::Polymarket) {
+        let recovered_closeout_positions = load_closeout_positions_state(
+            &run_id,
+            closeout_state_snapshot_file.as_path(),
+            "startup",
+        )
+        .await;
+        if !recovered_closeout_positions.is_empty() {
+            if let Err(err) = persist_closeout_positions_state(
+                closeout_state_snapshot_file.as_path(),
+                &run_id,
+                &recovered_closeout_positions,
+            )
+            .await
+            {
+                warn!(
+                    event_name = "closeout_state_persist_failed",
+                    run_id = %run_id,
+                    phase = "startup_normalize",
+                    snapshot_path = %closeout_state_snapshot_file.display(),
+                    tracked_positions = recovered_closeout_positions.len(),
+                    error = %err,
+                    "closeout_state_persist_failed"
+                );
+            }
+        }
+        closeout_open_positions = rebuild_closeout_open_positions(&recovered_closeout_positions);
         closeout_monitor = Some(spawn_closeout_position_monitor(
             run_id.clone(),
             cfg.market_rest_url.clone(),
             cfg.scan_request_timeout_ms,
             cfg.fee_bps,
+            closeout_state_snapshot_file.clone(),
+            Some(recovered_closeout_positions),
         ));
     }
     if complement_strategy_enabled && matches!(cfg.source, MarketSource::Polymarket) {
+        let recovered_complement_positions = load_complement_positions_state(
+            &run_id,
+            complement_state_snapshot_file.as_path(),
+            "startup",
+        )
+        .await;
+        if !recovered_complement_positions.is_empty() {
+            if let Err(err) = persist_complement_positions_state(
+                complement_state_snapshot_file.as_path(),
+                &run_id,
+                &recovered_complement_positions,
+            )
+            .await
+            {
+                warn!(
+                    event_name = "complement_state_persist_failed",
+                    run_id = %run_id,
+                    phase = "startup_normalize",
+                    snapshot_path = %complement_state_snapshot_file.display(),
+                    tracked_positions = recovered_complement_positions.len(),
+                    error = %err,
+                    "complement_state_persist_failed"
+                );
+            }
+        }
+        complement_open_positions =
+            rebuild_complement_open_positions(&recovered_complement_positions);
         complement_monitor = Some(spawn_complement_position_monitor(
             run_id.clone(),
             cfg.market_rest_url.clone(),
             cfg.scan_request_timeout_ms,
-            cfg.fee_bps,
-            cfg.complement_exit_target_sum,
-            cfg.complement_exit_max_hold_ms,
+            ComplementExitPolicy {
+                fee_bps: cfg.fee_bps,
+                exit_target_sum: cfg.complement_exit_target_sum,
+                exit_max_hold_ms: cfg.complement_exit_max_hold_ms,
+            },
+            complement_state_snapshot_file.clone(),
+            Some(recovered_complement_positions),
         ));
     }
 
@@ -4863,9 +4804,14 @@ pub async fn run() -> Result<()> {
         closeout_monitor_running = closeout_monitor.is_some(),
         closeout_monitor_enabled = closeout_strategy_enabled && matches!(cfg.source, MarketSource::Polymarket),
         closeout_monitor_poll_interval_ms = CLOSEOUT_MONITOR_POLL_INTERVAL_MS,
+        closeout_state_snapshot_path = %closeout_state_snapshot_file.display(),
+        closeout_recovered_positions = closeout_open_positions.len(),
         complement_monitor_running = complement_monitor.is_some(),
         complement_monitor_enabled = complement_strategy_enabled && matches!(cfg.source, MarketSource::Polymarket),
         complement_monitor_poll_interval_ms = COMPLEMENT_MONITOR_POLL_INTERVAL_MS,
+        complement_state_snapshot_path = %complement_state_snapshot_file.display(),
+        complement_recovered_positions = complement_open_positions.len(),
+        complement_frozen_pairs = complement_frozen_pairs.len(),
         ws_url = %cfg.market_ws_url,
         rest_url = %cfg.market_rest_url,
         output = %cfg.output_path,
@@ -5058,6 +5004,8 @@ pub async fn run() -> Result<()> {
                         cfg.market_rest_url.clone(),
                         cfg.scan_request_timeout_ms,
                         cfg.fee_bps,
+                        closeout_state_snapshot_file.clone(),
+                        None,
                     ));
                     info!(
                         event_name = "background_task_restart_applied",
@@ -5079,9 +5027,13 @@ pub async fn run() -> Result<()> {
                         run_id.clone(),
                         cfg.market_rest_url.clone(),
                         cfg.scan_request_timeout_ms,
-                        cfg.fee_bps,
-                        cfg.complement_exit_target_sum,
-                        cfg.complement_exit_max_hold_ms,
+                        ComplementExitPolicy {
+                            fee_bps: cfg.fee_bps,
+                            exit_target_sum: cfg.complement_exit_target_sum,
+                            exit_max_hold_ms: cfg.complement_exit_max_hold_ms,
+                        },
+                        complement_state_snapshot_file.clone(),
+                        None,
                     ));
                     info!(
                         event_name = "background_task_restart_applied",
@@ -5130,6 +5082,7 @@ pub async fn run() -> Result<()> {
                     closeout_pending_orders: &mut closeout_pending_orders,
                     closeout_open_positions: &mut closeout_open_positions,
                     complement_open_positions: &mut complement_open_positions,
+                    complement_frozen_pairs: &mut complement_frozen_pairs,
                 };
                 process_opportunity_event(
                     &process_env,
@@ -5308,6 +5261,7 @@ pub async fn run() -> Result<()> {
                             closeout_pending_orders: &mut closeout_pending_orders,
                             closeout_open_positions: &mut closeout_open_positions,
                             complement_open_positions: &mut complement_open_positions,
+                            complement_frozen_pairs: &mut complement_frozen_pairs,
                         };
                         process_opportunity_event(
                             &process_env,
@@ -5378,6 +5332,7 @@ pub async fn run() -> Result<()> {
         closeout_open_positions = closeout_open_positions.len(),
         closeout_pending_orders = closeout_pending_orders.len(),
         complement_open_positions = complement_open_positions.len(),
+        complement_frozen_pairs = complement_frozen_pairs.len(),
         degraded_mode = health.degraded,
         persisted_events,
         event_name = "process_terminating",
@@ -5385,7 +5340,7 @@ pub async fn run() -> Result<()> {
     );
 
     println!(
-        "Run finished. run_id={run_id} mode={:?} select_mode={:?} raw={} market={} opp={} exec={} pool_updates={} pool_switches={} scanner_restarts={} closeout_monitor_restarts={} complement_monitor_restarts={} risk_reject={} exposure={} available_capital={} closeout_open={} complement_open={} data_integrity={} persisted={} output={}",
+        "Run finished. run_id={run_id} mode={:?} select_mode={:?} raw={} market={} opp={} exec={} pool_updates={} pool_switches={} scanner_restarts={} closeout_monitor_restarts={} complement_monitor_restarts={} risk_reject={} exposure={} available_capital={} closeout_open={} complement_open={} complement_frozen={} data_integrity={} persisted={} output={}",
         cfg.run_mode,
         cfg.market_select_mode,
         stats.raw_messages,
@@ -5402,6 +5357,7 @@ pub async fn run() -> Result<()> {
         risk_guard.available_capital(),
         closeout_open_positions.len(),
         complement_open_positions.len(),
+        complement_frozen_pairs.len(),
         stats.data_integrity_errors,
         persisted_events,
         cfg.output_path
@@ -5762,13 +5718,188 @@ mod tests {
         .expect("target should trigger exit opportunity");
 
         assert_eq!(meta.trigger, "implied_bid_target");
+        assert!(!meta.force_exit);
         assert_eq!(opp.strategy_id, "complement_arb_v1");
         assert_eq!(opp.market_id, "token-a");
+        assert_eq!(opp.edge_bps, meta.raw_edge_after_fee_bps);
         assert_eq!(
             opp.typed_payload().signal.side,
             Some(domain::OpportunitySide::Sell)
         );
+        assert!(!opp.typed_payload().signal.force_exit);
         assert_eq!(opp.typed_payload().signal.bundle_legs.len(), 2);
+    }
+
+    #[test]
+    fn build_complement_monitor_exit_opportunity_marks_force_exit_and_keeps_negative_edge() {
+        let position = ComplementTrackedPosition {
+            pair_key: "token-a|token-b".to_string(),
+            strategy_id: "complement_arb_v1".to_string(),
+            market_slug: Some("btc-updown-5m".to_string()),
+            leg_a_market_id: "token-a".to_string(),
+            leg_b_market_id: "token-b".to_string(),
+            entry_cost: Decimal::new(105, 2),
+            remaining_size: Decimal::ONE,
+            opened_ts_ms: 1_000,
+            pair_end_ts_ms: Some(1_500),
+            pending_exit: false,
+        };
+        let leg_a_book = TopOfBook {
+            best_bid: Decimal::new(50, 2),
+            best_ask: Decimal::new(51, 2),
+            best_bid_size: Decimal::new(10, 0),
+            best_ask_size: Decimal::new(10, 0),
+        };
+        let leg_b_book = TopOfBook {
+            best_bid: Decimal::new(50, 2),
+            best_ask: Decimal::new(51, 2),
+            best_bid_size: Decimal::new(10, 0),
+            best_ask_size: Decimal::new(10, 0),
+        };
+
+        let (opp, meta) = build_complement_monitor_exit_opportunity(
+            "run-1",
+            &position,
+            &leg_a_book,
+            &leg_b_book,
+            ComplementExitPolicy {
+                fee_bps: 0,
+                exit_target_sum: Decimal::new(11, 1),
+                exit_max_hold_ms: 3_600_000,
+            },
+            7,
+            2_000,
+        )
+        .expect("market_end should trigger force-exit");
+
+        assert_eq!(meta.trigger, "market_end");
+        assert!(meta.force_exit);
+        assert!(meta.raw_edge_after_fee_bps < 0);
+        assert_eq!(opp.edge_bps, meta.raw_edge_after_fee_bps);
+        assert!(opp.typed_payload().signal.force_exit);
+        assert_eq!(
+            opp.typed_payload().signal.edge_after_fee_bps,
+            Some(meta.raw_edge_after_fee_bps)
+        );
+    }
+
+    fn tmp_snapshot_path(prefix: &str) -> PathBuf {
+        let mut path = std::env::temp_dir();
+        path.push(format!(
+            "{prefix}_{}_{}.json",
+            std::process::id(),
+            Uuid::new_v4()
+        ));
+        path
+    }
+
+    #[tokio::test]
+    async fn load_closeout_positions_state_resets_pending_when_run_changes() {
+        let path = tmp_snapshot_path("ab036_closeout_state");
+        let snapshot = CloseoutPositionStateSnapshot {
+            run_id: "run-old".to_string(),
+            positions: vec![CloseoutTrackedPosition {
+                market_id: "token-yes".to_string(),
+                hedge_market_id: "token-no".to_string(),
+                strategy_id: "closeout_prob_v1".to_string(),
+                market_slug: Some("btc-closeout".to_string()),
+                entry_price: Decimal::new(83, 2),
+                remaining_size: Decimal::new(2, 0),
+                opened_ts_ms: 1_000,
+                closeout_end_ts_ms: 2_000,
+                pending_exit: true,
+            }],
+        };
+        tokio::fs::write(
+            &path,
+            serde_json::to_vec(&snapshot).expect("serialize snapshot"),
+        )
+        .await
+        .expect("write snapshot");
+
+        let recovered = load_closeout_positions_state("run-new", path.as_path(), "test").await;
+        let recovered_position = recovered
+            .get("token-yes")
+            .expect("closeout position must be recovered");
+        assert_eq!(recovered.len(), 1);
+        assert_eq!(recovered_position.remaining_size, Decimal::new(2, 0));
+        assert!(!recovered_position.pending_exit);
+
+        let open_positions = rebuild_closeout_open_positions(&recovered);
+        assert_eq!(
+            open_positions.get("token-yes").copied(),
+            Some(Decimal::new(2, 0))
+        );
+
+        let _ = tokio::fs::remove_file(&path).await;
+    }
+
+    #[tokio::test]
+    async fn load_complement_positions_state_skips_invalid_and_duplicate_items() {
+        let path = tmp_snapshot_path("ab036_complement_state");
+        let snapshot = ComplementPositionStateSnapshot {
+            run_id: "run-old".to_string(),
+            positions: vec![
+                ComplementTrackedPosition {
+                    pair_key: "token-a|token-b".to_string(),
+                    strategy_id: "complement_arb_v1".to_string(),
+                    market_slug: Some("btc-updown-5m".to_string()),
+                    leg_a_market_id: "token-a".to_string(),
+                    leg_b_market_id: "token-b".to_string(),
+                    entry_cost: Decimal::new(95, 2),
+                    remaining_size: Decimal::new(3, 0),
+                    opened_ts_ms: 1_000,
+                    pair_end_ts_ms: Some(2_000),
+                    pending_exit: true,
+                },
+                ComplementTrackedPosition {
+                    pair_key: "token-a|token-b".to_string(),
+                    strategy_id: "complement_arb_v1".to_string(),
+                    market_slug: Some("btc-updown-5m".to_string()),
+                    leg_a_market_id: "token-a".to_string(),
+                    leg_b_market_id: "token-b".to_string(),
+                    entry_cost: Decimal::new(95, 2),
+                    remaining_size: Decimal::new(1, 0),
+                    opened_ts_ms: 1_500,
+                    pair_end_ts_ms: Some(2_500),
+                    pending_exit: false,
+                },
+                ComplementTrackedPosition {
+                    pair_key: "token-x|token-y".to_string(),
+                    strategy_id: "complement_arb_v1".to_string(),
+                    market_slug: Some("btc-updown-5m".to_string()),
+                    leg_a_market_id: "token-x".to_string(),
+                    leg_b_market_id: "token-y".to_string(),
+                    entry_cost: Decimal::new(95, 2),
+                    remaining_size: Decimal::ZERO,
+                    opened_ts_ms: 1_500,
+                    pair_end_ts_ms: Some(2_500),
+                    pending_exit: false,
+                },
+            ],
+        };
+        tokio::fs::write(
+            &path,
+            serde_json::to_vec(&snapshot).expect("serialize snapshot"),
+        )
+        .await
+        .expect("write snapshot");
+
+        let recovered = load_complement_positions_state("run-new", path.as_path(), "test").await;
+        let recovered_position = recovered
+            .get("token-a|token-b")
+            .expect("complement position must be recovered");
+        assert_eq!(recovered.len(), 1);
+        assert_eq!(recovered_position.remaining_size, Decimal::new(3, 0));
+        assert!(!recovered_position.pending_exit);
+
+        let open_positions = rebuild_complement_open_positions(&recovered);
+        assert_eq!(
+            open_positions.get("token-a|token-b").copied(),
+            Some(Decimal::new(3, 0))
+        );
+
+        let _ = tokio::fs::remove_file(&path).await;
     }
 
     #[tokio::test]
@@ -5822,7 +5953,7 @@ mod tests {
         let (tx, mut rx) = mpsc::channel(4);
         let mut open_positions: HashMap<String, Decimal> = HashMap::new();
 
-        sync_complement_monitor_with_executions(
+        let repair_plans = sync_complement_monitor_with_executions(
             "run-1",
             &executions,
             "opp-1",
@@ -5831,6 +5962,7 @@ mod tests {
             Some(&tx),
         )
         .await;
+        assert!(repair_plans.is_empty());
 
         assert_eq!(
             open_positions.get("token-a|token-b").copied(),
@@ -5845,6 +5977,182 @@ mod tests {
             }) => {
                 assert_eq!(pair_key, "token-a|token-b");
                 assert_eq!(filled_size, Decimal::ONE);
+            }
+            other => panic!("unexpected command: {other:?}"),
+        }
+    }
+
+    #[tokio::test]
+    async fn sync_complement_monitor_with_executions_builds_repair_plan_for_unbalanced_buy() {
+        let pending = ComplementPendingOrder {
+            pair_key: "token-a|token-b".to_string(),
+            strategy_id: "complement_arb_v1".to_string(),
+            market_slug: Some("btc-updown-5m".to_string()),
+            side: ComplementOrderSide::Buy,
+            leg_a_market_id: "token-a".to_string(),
+            leg_b_market_id: "token-b".to_string(),
+            leg_a_entry_price: Decimal::new(43, 2),
+            leg_b_entry_price: Decimal::new(55, 2),
+            order_size: Decimal::ONE,
+            pair_end_ts_ms: None,
+        };
+        let executions = vec![
+            domain::ExecutionEvent {
+                execution_event_id: "exec:buy-1:leg-a:filled".to_string(),
+                opportunity_id: "opp-buy-1".to_string(),
+                strategy_id: "complement_arb_v1".to_string(),
+                market_id: "token-a".to_string(),
+                market_slug: None,
+                order_id: "order-opp-buy-1:leg-1:token-a".to_string(),
+                order_size: Decimal::ONE,
+                status: domain::ExecutionStatus::Filled,
+                filled_size: Decimal::ONE,
+                avg_fill_price: Some(Decimal::new(43, 2)),
+                fee: Decimal::ZERO,
+                pnl_estimate: Decimal::ZERO,
+                error_code: None,
+                ts_execution_ms: 10,
+            },
+            domain::ExecutionEvent {
+                execution_event_id: "exec:buy-1:leg-b:cancelled".to_string(),
+                opportunity_id: "opp-buy-1".to_string(),
+                strategy_id: "complement_arb_v1".to_string(),
+                market_id: "token-b".to_string(),
+                market_slug: None,
+                order_id: "order-opp-buy-1:leg-2:token-b".to_string(),
+                order_size: Decimal::ONE,
+                status: domain::ExecutionStatus::Cancelled,
+                filled_size: Decimal::new(4, 1),
+                avg_fill_price: Some(Decimal::new(55, 2)),
+                fee: Decimal::ZERO,
+                pnl_estimate: Decimal::ZERO,
+                error_code: Some("EXECUTION_UNFILLED_REMAINDER".to_string()),
+                ts_execution_ms: 11,
+            },
+        ];
+        let (tx, mut rx) = mpsc::channel(4);
+        let mut open_positions: HashMap<String, Decimal> = HashMap::new();
+
+        let repair_plans = sync_complement_monitor_with_executions(
+            "run-1",
+            &executions,
+            "opp-buy-1",
+            &pending,
+            &mut open_positions,
+            Some(&tx),
+        )
+        .await;
+
+        assert_eq!(repair_plans.len(), 1);
+        let plan = &repair_plans[0];
+        assert_eq!(plan.trigger, ComplementRepairTrigger::UnbalancedBuyFill);
+        assert_eq!(
+            plan.trigger.reason_code(),
+            COMPLEMENT_REPAIR_CODE_UNBALANCED_BUY_FILL
+        );
+        assert_eq!(plan.exposed_market_id, "token-a");
+        assert_eq!(plan.exposed_size, Decimal::new(6, 1));
+        assert_eq!(
+            open_positions.get("token-a|token-b").copied(),
+            Some(Decimal::new(4, 1))
+        );
+
+        match rx.recv().await {
+            Some(ComplementMonitorCommand::RegisterBuyFill {
+                pair_key,
+                filled_size,
+                ..
+            }) => {
+                assert_eq!(pair_key, "token-a|token-b");
+                assert_eq!(filled_size, Decimal::new(4, 1));
+            }
+            other => panic!("unexpected command: {other:?}"),
+        }
+    }
+
+    #[tokio::test]
+    async fn sync_complement_monitor_with_executions_builds_repair_plan_for_unbalanced_sell() {
+        let pending = ComplementPendingOrder {
+            pair_key: "token-a|token-b".to_string(),
+            strategy_id: "complement_arb_v1".to_string(),
+            market_slug: Some("btc-updown-5m".to_string()),
+            side: ComplementOrderSide::Sell,
+            leg_a_market_id: "token-a".to_string(),
+            leg_b_market_id: "token-b".to_string(),
+            leg_a_entry_price: Decimal::new(48, 2),
+            leg_b_entry_price: Decimal::new(52, 2),
+            order_size: Decimal::ONE,
+            pair_end_ts_ms: None,
+        };
+        let executions = vec![
+            domain::ExecutionEvent {
+                execution_event_id: "exec:sell-1:leg-a:filled".to_string(),
+                opportunity_id: "opp-sell-1".to_string(),
+                strategy_id: "complement_arb_v1".to_string(),
+                market_id: "token-a".to_string(),
+                market_slug: None,
+                order_id: "order-opp-sell-1:leg-1:token-a".to_string(),
+                order_size: Decimal::ONE,
+                status: domain::ExecutionStatus::Filled,
+                filled_size: Decimal::ONE,
+                avg_fill_price: Some(Decimal::new(51, 2)),
+                fee: Decimal::ZERO,
+                pnl_estimate: Decimal::ZERO,
+                error_code: None,
+                ts_execution_ms: 20,
+            },
+            domain::ExecutionEvent {
+                execution_event_id: "exec:sell-1:leg-b:cancelled".to_string(),
+                opportunity_id: "opp-sell-1".to_string(),
+                strategy_id: "complement_arb_v1".to_string(),
+                market_id: "token-b".to_string(),
+                market_slug: None,
+                order_id: "order-opp-sell-1:leg-2:token-b".to_string(),
+                order_size: Decimal::ONE,
+                status: domain::ExecutionStatus::Cancelled,
+                filled_size: Decimal::new(4, 1),
+                avg_fill_price: Some(Decimal::new(51, 2)),
+                fee: Decimal::ZERO,
+                pnl_estimate: Decimal::ZERO,
+                error_code: Some("EXECUTION_UNFILLED_REMAINDER".to_string()),
+                ts_execution_ms: 21,
+            },
+        ];
+        let (tx, mut rx) = mpsc::channel(4);
+        let mut open_positions: HashMap<String, Decimal> = HashMap::new();
+        open_positions.insert("token-a|token-b".to_string(), Decimal::ONE);
+
+        let repair_plans = sync_complement_monitor_with_executions(
+            "run-1",
+            &executions,
+            "opp-sell-1",
+            &pending,
+            &mut open_positions,
+            Some(&tx),
+        )
+        .await;
+
+        assert_eq!(repair_plans.len(), 1);
+        let plan = &repair_plans[0];
+        assert_eq!(plan.trigger, ComplementRepairTrigger::UnbalancedSellFill);
+        assert_eq!(
+            plan.trigger.reason_code(),
+            COMPLEMENT_REPAIR_CODE_UNBALANCED_SELL_FILL
+        );
+        assert_eq!(plan.exposed_market_id, "token-b");
+        assert_eq!(plan.exposed_size, Decimal::new(6, 1));
+        assert_eq!(
+            open_positions.get("token-a|token-b").copied(),
+            Some(Decimal::new(6, 1))
+        );
+
+        match rx.recv().await {
+            Some(ComplementMonitorCommand::ApplySellFill {
+                pair_key,
+                filled_size,
+            }) => {
+                assert_eq!(pair_key, "token-a|token-b");
+                assert_eq!(filled_size, Decimal::new(4, 1));
             }
             other => panic!("unexpected command: {other:?}"),
         }
@@ -5910,6 +6218,357 @@ mod tests {
             summary.terminal_status,
             Some(domain::ExecutionStatus::Cancelled)
         );
+    }
+
+    #[tokio::test]
+    async fn exit_recovery_capital_recycle_path_is_regression_guarded() {
+        #[derive(Clone, Copy)]
+        enum ExitTriggerCase {
+            Target,
+            MaxHold,
+            MarketEnd,
+        }
+
+        impl ExitTriggerCase {
+            fn as_str(self) -> &'static str {
+                match self {
+                    Self::Target => "target",
+                    Self::MaxHold => "max_hold",
+                    Self::MarketEnd => "market_end",
+                }
+            }
+        }
+
+        fn build_complement_buy_opportunity(
+            run_id: &str,
+            trigger: ExitTriggerCase,
+        ) -> domain::OpportunityEvent {
+            let opportunity_id = format!("ab038-buy-{}-{}", trigger.as_str(), Uuid::new_v4());
+            domain::OpportunityEvent {
+                opportunity_id,
+                run_id: run_id.to_string(),
+                strategy_id: "complement_arb_v1".to_string(),
+                market_id: "token-a".to_string(),
+                edge_bps: 20,
+                confidence: Decimal::new(80, 2),
+                reason: format!("ab038 buy seed trigger={}", trigger.as_str()),
+                inputs: serde_json::json!({
+                    "runtime": {
+                        "market_slug": format!("ab038-{}", trigger.as_str()),
+                        "active_market_end_ts_ms": {
+                            "token-a": 9_999_999_999_999_i64,
+                            "token-b": 9_999_999_999_999_i64,
+                        }
+                    },
+                    "signal": {
+                        "side": "buy",
+                        "force_exit": false,
+                        "edge_after_fee_bps": 20,
+                        "gross_edge_bps": 20,
+                        "bundle_legs": [
+                            {
+                                "market_id": "token-a",
+                                "side": "buy",
+                                "entry_price": "0.49",
+                                "gross_edge_bps": 20,
+                                "edge_after_fee_bps": 20,
+                                "suggested_size": "1.0",
+                                "ttl_ms": 2000,
+                                "market_snapshot": {
+                                    "best_bid": "0.48",
+                                    "best_ask": "0.49",
+                                    "bid_size": "0.0",
+                                    "ask_size": "50.0"
+                                }
+                            },
+                            {
+                                "market_id": "token-b",
+                                "side": "buy",
+                                "entry_price": "0.49",
+                                "gross_edge_bps": 20,
+                                "edge_after_fee_bps": 20,
+                                "suggested_size": "1.0",
+                                "ttl_ms": 2000,
+                                "market_snapshot": {
+                                    "best_bid": "0.48",
+                                    "best_ask": "0.49",
+                                    "bid_size": "0.0",
+                                    "ask_size": "50.0"
+                                }
+                            }
+                        ],
+                    },
+                    "pair": {
+                        "slug": format!("ab038-{}", trigger.as_str()),
+                        "end_ts_ms": 9_999_999_999_999_i64,
+                    }
+                }),
+                ts_decision_ms: domain::now_ms(),
+            }
+        }
+
+        for trigger in [
+            ExitTriggerCase::Target,
+            ExitTriggerCase::MaxHold,
+            ExitTriggerCase::MarketEnd,
+        ] {
+            let run_id = format!("ab038-run-{}", Uuid::new_v4());
+            let mut output_path = std::env::temp_dir();
+            output_path.push(format!("ab038_{}_{}.jsonl", trigger.as_str(), run_id));
+            let output_path_str = output_path
+                .to_str()
+                .expect("temp output path should be utf-8")
+                .to_string();
+            let store = JsonlEventStore::new(&output_path)
+                .await
+                .expect("store should be created");
+            let mut execution = PaperExecutionEngine::new(0, Decimal::ONE);
+            let risk_cfg = RiskGuardConfig {
+                initial_capital: Decimal::new(2, 0),
+                max_order_size: Decimal::ONE,
+                max_total_exposure: Decimal::new(10, 0),
+                cooldown_ms: 0,
+                market_reentry_lock_ms: 0,
+                circuit_breaker_rejections: 10,
+            };
+            let mut risk_guard = RiskGuard::new(risk_cfg.initial_capital);
+            let cfg = AppConfig {
+                run_mode: RunMode::LowLatency,
+                source: MarketSource::Mock,
+                market_select_mode: MarketSelectMode::Manual,
+                market_ids: vec!["token-a".to_string(), "token-b".to_string()],
+                strategies: vec!["complement_arb_v1".to_string()],
+                market_slug: Some(format!("ab038-{}", trigger.as_str())),
+                market_ws_url: "ws://example".to_string(),
+                market_rest_url: "http://example".to_string(),
+                max_events: -1,
+                event_delay_ms: 0,
+                heartbeat_interval_ms: 10_000,
+                emit_business_logs: false,
+                simulate_disconnect_every: 0,
+                min_edge_bps: 1,
+                order_size: Decimal::ONE,
+                fee_bps: 0,
+                risk_initial_capital: risk_cfg.initial_capital,
+                risk_max_order_size: risk_cfg.max_order_size,
+                risk_max_total_exposure: risk_cfg.max_total_exposure,
+                risk_cooldown_ms: risk_cfg.cooldown_ms,
+                risk_market_reentry_lock_ms: risk_cfg.market_reentry_lock_ms,
+                risk_circuit_breaker_rejections: risk_cfg.circuit_breaker_rejections,
+                data_integrity_alert_rate: DEFAULT_DATA_INTEGRITY_ALERT_RATE,
+                data_integrity_alert_min_samples: DEFAULT_DATA_INTEGRITY_ALERT_MIN_SAMPLES,
+                data_integrity_alert_consecutive: DEFAULT_DATA_INTEGRITY_ALERT_CONSECUTIVE,
+                scan_market_limit: DEFAULT_SCAN_MARKET_LIMIT,
+                scan_top_volume: DEFAULT_SCAN_TOP_VOLUME,
+                scan_max_workers: DEFAULT_SCAN_MAX_WORKERS,
+                scan_interval_ms: DEFAULT_SCAN_INTERVAL_MS,
+                scan_min_edge_bps: DEFAULT_SCAN_MIN_EDGE_BPS,
+                scan_candidate_pool_size: DEFAULT_SCAN_CANDIDATE_POOL_SIZE,
+                scan_switch_min_improvement_bps: DEFAULT_SCAN_SWITCH_MIN_IMPROVEMENT_BPS,
+                scan_request_timeout_ms: DEFAULT_SCAN_REQUEST_TIMEOUT_MS,
+                complement_exit_target_sum: Decimal::ONE,
+                complement_exit_max_hold_ms: DEFAULT_COMPLEMENT_EXIT_MAX_HOLD_MS,
+                background_task_restart_base_delay_ms:
+                    DEFAULT_BACKGROUND_TASK_RESTART_BASE_DELAY_MS,
+                background_task_restart_max_delay_ms: DEFAULT_BACKGROUND_TASK_RESTART_MAX_DELAY_MS,
+                output_path: output_path_str.clone(),
+            };
+            let market_option_labels: MarketOptionLabelMap = HashMap::new();
+            let execution_ctx = ExecutionContext {
+                run_id: run_id.clone(),
+            };
+            let env = OpportunityProcessEnv {
+                run_id: &run_id,
+                cfg: &cfg,
+                market_option_labels: &market_option_labels,
+                persist_full_events: false,
+                business_logs_enabled: false,
+                store: &store,
+                execution_ctx: &execution_ctx,
+                risk_cfg: &risk_cfg,
+                closeout_monitor_command_tx: None,
+                complement_monitor_command_tx: None,
+            };
+            let mut stats = RunStats::default();
+            let mut closeout_pending_orders: HashMap<String, CloseoutPendingOrder> = HashMap::new();
+            let mut closeout_open_positions: HashMap<String, Decimal> = HashMap::new();
+            let mut complement_open_positions: HashMap<String, Decimal> = HashMap::new();
+            let mut complement_frozen_pairs: HashMap<String, ComplementFrozenPairState> =
+                HashMap::new();
+
+            let buy_opp = build_complement_buy_opportunity(&run_id, trigger);
+            let mut buy_state = OpportunityProcessState {
+                closeout_pending_orders: &mut closeout_pending_orders,
+                closeout_open_positions: &mut closeout_open_positions,
+                complement_open_positions: &mut complement_open_positions,
+                complement_frozen_pairs: &mut complement_frozen_pairs,
+            };
+            process_opportunity_event(
+                &env,
+                buy_opp,
+                &mut execution,
+                &mut risk_guard,
+                &mut stats,
+                &mut buy_state,
+            )
+            .await
+            .expect("buy path should process");
+            assert_eq!(
+                complement_open_positions.get("token-a|token-b").copied(),
+                Some(Decimal::ONE)
+            );
+            assert_eq!(
+                risk_guard.available_capital(),
+                Decimal::ZERO,
+                "buy fill should consume configured initial capital"
+            );
+
+            let (entry_cost, opened_ts_ms, pair_end_ts_ms, expected_trigger, now_ms) = match trigger
+            {
+                ExitTriggerCase::Target => (
+                    Decimal::new(98, 2),
+                    1_000_i64,
+                    Some(9_999_999_999_999_i64),
+                    "implied_bid_target",
+                    2_000_i64,
+                ),
+                ExitTriggerCase::MaxHold => (
+                    Decimal::new(105, 2),
+                    1_000_i64,
+                    Some(9_999_999_999_999_i64),
+                    "max_hold",
+                    1_000 + DEFAULT_COMPLEMENT_EXIT_MAX_HOLD_MS as i64 + 1,
+                ),
+                ExitTriggerCase::MarketEnd => (
+                    Decimal::new(105, 2),
+                    1_000_i64,
+                    Some(1_500_i64),
+                    "market_end",
+                    2_000_i64,
+                ),
+            };
+            let tracked_position = ComplementTrackedPosition {
+                pair_key: "token-a|token-b".to_string(),
+                strategy_id: "complement_arb_v1".to_string(),
+                market_slug: Some(format!("ab038-{}", trigger.as_str())),
+                leg_a_market_id: "token-a".to_string(),
+                leg_b_market_id: "token-b".to_string(),
+                entry_cost,
+                remaining_size: Decimal::ONE,
+                opened_ts_ms,
+                pair_end_ts_ms,
+                pending_exit: false,
+            };
+            let mut tracked_positions = HashMap::new();
+            tracked_positions.insert(tracked_position.pair_key.clone(), tracked_position.clone());
+            let snapshot_path = complement_state_snapshot_path(&output_path_str);
+            persist_complement_positions_state(
+                snapshot_path.as_path(),
+                &run_id,
+                &tracked_positions,
+            )
+            .await
+            .expect("snapshot should persist");
+            let recovered_positions =
+                load_complement_positions_state(&run_id, snapshot_path.as_path(), "test_restart")
+                    .await;
+            complement_open_positions = rebuild_complement_open_positions(&recovered_positions);
+            assert_eq!(
+                complement_open_positions.get("token-a|token-b").copied(),
+                Some(Decimal::ONE),
+                "recovery should restore open position gate"
+            );
+
+            let leg_a_book = TopOfBook {
+                best_bid: Decimal::new(50, 2),
+                best_ask: Decimal::new(51, 2),
+                best_bid_size: Decimal::new(50, 0),
+                best_ask_size: Decimal::ZERO,
+            };
+            let leg_b_book = TopOfBook {
+                best_bid: Decimal::new(50, 2),
+                best_ask: Decimal::new(51, 2),
+                best_bid_size: Decimal::new(50, 0),
+                best_ask_size: Decimal::ZERO,
+            };
+            let (sell_opp, signal_meta) = build_complement_monitor_exit_opportunity(
+                &run_id,
+                &tracked_position,
+                &leg_a_book,
+                &leg_b_book,
+                ComplementExitPolicy {
+                    fee_bps: 0,
+                    exit_target_sum: if matches!(trigger, ExitTriggerCase::Target) {
+                        Decimal::ONE
+                    } else {
+                        Decimal::new(11, 1)
+                    },
+                    exit_max_hold_ms: DEFAULT_COMPLEMENT_EXIT_MAX_HOLD_MS,
+                },
+                1,
+                now_ms,
+            )
+            .expect("exit opportunity should be emitted");
+            assert_eq!(signal_meta.trigger, expected_trigger);
+
+            let mut sell_state = OpportunityProcessState {
+                closeout_pending_orders: &mut closeout_pending_orders,
+                closeout_open_positions: &mut closeout_open_positions,
+                complement_open_positions: &mut complement_open_positions,
+                complement_frozen_pairs: &mut complement_frozen_pairs,
+            };
+            process_opportunity_event(
+                &env,
+                sell_opp.clone(),
+                &mut execution,
+                &mut risk_guard,
+                &mut stats,
+                &mut sell_state,
+            )
+            .await
+            .expect("sell exit should process");
+            assert!(
+                complement_open_positions
+                    .get("token-a|token-b")
+                    .copied()
+                    .unwrap_or(Decimal::ZERO)
+                    <= Decimal::ZERO,
+                "first sell should close recovered open position"
+            );
+            assert!(
+                risk_guard.available_capital() > Decimal::ZERO,
+                "sell exit should recycle capital from zero to positive"
+            );
+
+            let execution_events_after_first_sell = stats.execution_events;
+            let mut duplicate_sell_state = OpportunityProcessState {
+                closeout_pending_orders: &mut closeout_pending_orders,
+                closeout_open_positions: &mut closeout_open_positions,
+                complement_open_positions: &mut complement_open_positions,
+                complement_frozen_pairs: &mut complement_frozen_pairs,
+            };
+            process_opportunity_event(
+                &env,
+                sell_opp,
+                &mut execution,
+                &mut risk_guard,
+                &mut stats,
+                &mut duplicate_sell_state,
+            )
+            .await
+            .expect("duplicate sell should be safely skipped");
+            assert_eq!(
+                stats.execution_events, execution_events_after_first_sell,
+                "duplicate sell after recovery must not emit duplicate executions"
+            );
+
+            store
+                .flush(1_000)
+                .await
+                .expect("store flush should succeed");
+            let _ = tokio::fs::remove_file(&snapshot_path).await;
+            let _ = tokio::fs::remove_file(&output_path).await;
+        }
     }
 
     #[test]

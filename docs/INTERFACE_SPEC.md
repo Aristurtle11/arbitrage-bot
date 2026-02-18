@@ -83,7 +83,9 @@ pub trait EventStore {
 - C14: CLOB `/book` top-of-book 拉取与 JSON 解析 MUST 通过 `adapters-market` 统一 helper（`fetch_polymarket_top_of_book`）实现；app 层不得重复实现重试与字段解析逻辑。
 - C15: scanner 与 complement/closeout monitor 等后台协程 MUST 由 orchestrator 监督（持有 `JoinHandle`、异常退出退避重启、停机显式 shutdown + join），不得仅靠 channel 断开被动感知。
 - C16: ingestion 与 storage 的 dedup 缓存 MUST 采用有界策略；缓存淘汰后允许旧幂等键再次进入写入/处理路径，行为需可测试与可解释。
-- C17: 当 `complement_arb_*` 机会产生 buy fill 后，orchestrator MUST 将 pair 持仓同步到 `Complement Position Monitor`；monitor 在 `sum(best_bid)>=target` 或 `max_hold` 触发时 MUST 发出 `OpportunityEvent(side=sell,bundle)` 并在执行终态后回写仓位状态。
+- C17: 当 `complement_arb_*` 机会产生 buy fill 后，orchestrator MUST 将 pair 持仓同步到 `Complement Position Monitor`；monitor 在 `sum(best_bid)>=target`、`max_hold` 或 `market_end` 触发时 MUST 发出 `OpportunityEvent(side=sell,bundle)` 并在执行终态后回写仓位状态。
+- C18: 当 `OpportunityEvent.inputs.signal.force_exit=true` 且 `signal.side=sell` 时，`ExecutionEngine` MUST 允许去风险退出在 `edge_after_fee_bps<=0` 场景继续执行；非 force-exit 路径仍保持非正边际拒绝策略。
+- C19: 当 complement bundle buy/sell 终态出现腿成交不平衡时，orchestrator MUST 进入修复工作流（单腿去风险卖出走 `RiskGuard -> ExecutionEngine -> EventStore`）；若修复未完成 MUST 将该 pair 置为 frozen 并阻止后续同 pair 新开仓。
 
 ## 5. Timeout and Retry Baseline
 | Interface | Timeout | Retry |

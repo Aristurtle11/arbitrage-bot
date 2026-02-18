@@ -70,15 +70,24 @@
 
 `inputs` 在策略 v1（`book_edge_v1`）中 SHOULD 包含以下可执行子字段：
 - `signal.side`
+- `signal.force_exit`
 - `signal.entry_price`
 - `signal.target_price`
 - `signal.edge_after_fee_bps`
 - `signal.suggested_size`
 - `signal.ttl_ms`
 
+`inputs` 在修复策略（`complement_repair_v1`）中 SHOULD 额外包含：
+- `repair.pair_key`
+- `repair.trigger`
+- `repair.reason_code`
+- `repair.exposed_market_id`
+- `repair.exposed_size`
+
 `inputs` 读取契约（AB-029）：
 - 关键路径 MUST 通过领域层 typed view（`OpportunityPayload`）访问 `signal/runtime/pair/bundle/legs`，禁止在 app/risk/execution 中散落字符串路径解析。
 - typed view MUST 兼容数值字段的字符串/数值两种编码（如 `entry_price/suggested_size/ttl_ms/end_ts_ms`）。
+- `signal.force_exit` 默认值 MUST 为 `false`；当其为 `true` 且 `signal.side=sell` 时，表示该机会属于去风险退出语义，`edge_after_fee_bps` MAY 为负值。
 - `signal.bundle_legs` MUST 区分三种状态：`missing` / `invalid type` / `present`（含空数组），以支持确定性错误处理。
 
 ### 4.3 SimOrderIntent

@@ -61,6 +61,9 @@
 | `ExecutionError` | `EXECUTION_BUNDLE_LEG_REJECTED` | S1 | 0 | 标记 bundle 失败并记录 |
 | `ExecutionError` | `EXECUTION_BUNDLE_TIMEOUT` | S2 | 1 | 标记 bundle 超时并记录 |
 | `ExecutionError` | `EXECUTION_BUNDLE_UNFILLED_REMAINDER` | S1 | 0 | 标记 bundle 余量未成交并记录 |
+| `ExecutionError` | `COMPLEMENT_REPAIR_UNBALANCED_BUY_FILL` | S1 | 0 | 触发单腿去风险修复卖出并记录 |
+| `ExecutionError` | `COMPLEMENT_REPAIR_UNBALANCED_SELL_FILL` | S1 | 0 | 触发单腿去风险修复卖出并记录 |
+| `ExecutionError` | `COMPLEMENT_REPAIR_FROZEN_PAIR` | S2 | 0 | 冻结 pair，阻止后续新开仓并升级告警 |
 | `ExecutionError` | `EXECUTION_STORE_UNAVAILABLE` | S2 | 2 | 重试 2 次，失败后进入 degraded |
 | `StorageError` | `STORAGE_IO_ERROR` | S2 | 2 | 重试后升级为 S3 |
 | `InternalError` | `UNREACHABLE_STATE` | S3 | 0 | 立即受控退出 |

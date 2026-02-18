@@ -42,6 +42,9 @@ MVP 关注稳定性和可回归，不以性能压测为主。
 - 套利策略校验：`complement_arb_v1` 需覆盖“成对 legs 就绪才发机会”“阈值抑制 no-op”“双腿配置缺失报错”；`complement_arb_mid_v1/complement_arb_5m_v1` 需覆盖 recurrence 过滤（`15m|hourly` 与 `5m`）与候选查询时间窗（未来 1h）。
 - 尾盘高胜率策略校验：`closeout_prob_v1` 需覆盖“2h 时间窗 gating”“dominant leg 概率阈值（`0.8 < p < 0.98`）”“扣费后正边际 gating”“`p>=0.99` 提前止盈卖出信号”。
 - 互补仓位退出监控校验：`complement_arb_*` buy fill 后需登记 pair 持仓；当 `sum(best_bid)` 达阈值或持仓超时需发出 bundle sell；卖单终态需回写持仓并释放资金。
+- 持仓快照恢复校验：complement/closeout monitor 的仓位快照在重启后需恢复 open positions；无效或重复记录需跳过，跨 run 恢复需清除 `pending_exit`。
+- 组合回归门禁（AB-038）：同一集成用例 MUST 同时覆盖 complement `target/max_hold/market_end` 退出触发、重启后仓位恢复继续退出、卖出后资金回笼可复用、重复卖出抑制（不重复下单/不重复执行事件）。
+- 不平衡腿修复校验：当 complement bundle buy/sell 出现腿成交不平衡时，系统需触发 `complement_repair_v1` 单腿去风险卖出；修复失败时需进入 frozen pair fail-safe 并阻止同 pair 新开仓。
 - 多腿执行校验：`engine-execution` 需覆盖“bundle 双腿成交时间线”与“任一 leg 拒绝导致 bundle 拒绝”路径；`RiskGuard` 需覆盖 bundle leg/bundle total 双层风控、余额不足拒单、市场重入锁、卖出回款释放资金路径。
 - 幂等写入与重复消息处理路径。
 - `adapters-storage` 关键路径测试：`append/load_range/flush/idempotency` 行为 MUST 覆盖，且去重缓存有界淘汰策略（eviction 后可再次写入）需有自动化测试。

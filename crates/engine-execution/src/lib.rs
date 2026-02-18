@@ -57,6 +57,7 @@ impl Side {
 struct BookExecutionInput {
     market_id: String,
     side: Side,
+    force_exit: bool,
     order_size: Decimal,
     entry_price: Decimal,
     ttl_ms: u64,
@@ -138,6 +139,7 @@ fn parse_book_execution_input(
     fee_bps: i64,
 ) -> Result<BookExecutionInput, ExecutionError> {
     let side = Side::from_payload(payload.signal.side);
+    let force_exit = payload.signal.force_exit;
 
     let entry_price = payload
         .signal
@@ -184,6 +186,7 @@ fn parse_book_execution_input(
     Ok(BookExecutionInput {
         market_id: opp.market_id.clone(),
         side,
+        force_exit,
         order_size,
         entry_price,
         ttl_ms,
@@ -206,6 +209,7 @@ fn parse_bundle_leg_execution_input(
         .clone()
         .unwrap_or_else(|| opp.market_id.clone());
     let side = Side::from_payload(leg.side);
+    let force_exit = payload.signal.force_exit;
 
     let entry_price = leg
         .entry_price
@@ -264,6 +268,7 @@ fn parse_bundle_leg_execution_input(
     Ok(BookExecutionInput {
         market_id,
         side,
+        force_exit,
         order_size,
         entry_price,
         ttl_ms,
@@ -317,7 +322,9 @@ fn parse_bundle_execution_input(
 }
 
 fn decide_fill_plan(input: &BookExecutionInput) -> FillPlan {
-    if input.edge_after_fee_bps <= 0 {
+    let reject_on_edge =
+        input.edge_after_fee_bps <= 0 && !(matches!(input.side, Side::Sell) && input.force_exit);
+    if reject_on_edge {
         return FillPlan {
             decision: FillDecision::Rejected,
             filled_size: Decimal::ZERO,
@@ -1003,6 +1010,52 @@ mod tests {
             )
             .await
             .expect("execution should pass");
+
+        assert_eq!(out.len(), 1);
+        assert_eq!(out[0].status, ExecutionStatus::Rejected);
+        assert_eq!(out[0].error_code.as_deref(), Some("EXECUTION_INVALID_EDGE"));
+    }
+
+    #[tokio::test]
+    async fn allows_force_exit_sell_with_non_positive_edge() {
+        let mut engine = PaperExecutionEngine::new(0, Decimal::new(10, 0));
+        let mut opp = sample_opp(-5, "sell", Decimal::new(100, 0), Decimal::new(1, 0), 3_000);
+        opp.inputs["signal"]["force_exit"] = serde_json::json!(true);
+
+        let out = engine
+            .on_opportunity(
+                &opp,
+                &ExecutionContext {
+                    run_id: "run-1".to_string(),
+                },
+            )
+            .await
+            .expect("force-exit sell should pass");
+
+        assert!(
+            out.iter()
+                .any(|event| event.status == ExecutionStatus::Accepted),
+            "force-exit path should be accepted"
+        );
+        assert_ne!(
+            out.last().map(|event| &event.status),
+            Some(&ExecutionStatus::Rejected)
+        );
+    }
+
+    #[tokio::test]
+    async fn still_rejects_sell_without_force_exit_on_non_positive_edge() {
+        let mut engine = PaperExecutionEngine::new(0, Decimal::new(10, 0));
+        let opp = sample_opp(-5, "sell", Decimal::new(100, 0), Decimal::new(1, 0), 3_000);
+        let out = engine
+            .on_opportunity(
+                &opp,
+                &ExecutionContext {
+                    run_id: "run-1".to_string(),
+                },
+            )
+            .await
+            .expect("execution should return deterministic rejection");
 
         assert_eq!(out.len(), 1);
         assert_eq!(out[0].status, ExecutionStatus::Rejected);

@@ -69,6 +69,9 @@ MVP 以结构化日志为核心，指标为最小集合。
 - `closeout_monitor_book_fetch_failed`
 - `closeout_exit_skipped_no_position`
 - `closeout_monitor_stopped`
+- `closeout_state_recovery_loaded`
+- `closeout_state_recovery_failed`
+- `closeout_state_persist_failed`
 - `closed_market_raw_dropped`
 - `closed_market_unsubscribe_applied`
 
@@ -79,6 +82,13 @@ MVP 以结构化日志为核心，指标为最小集合。
 - `complement_monitor_unbalanced_buy_fill`
 - `complement_monitor_unbalanced_sell_fill`
 - `complement_monitor_stopped`
+- `complement_state_recovery_loaded`
+- `complement_state_recovery_failed`
+- `complement_state_persist_failed`
+- `complement_repair_requested`
+- `complement_repair_completed`
+- `complement_repair_frozen`
+- `complement_repair_frozen_pair_skipped`
 
 当启用后台任务监督（scanner/closeout monitor）时，MUST 额外输出以下生命周期事件：
 - `candidate_pool_scanner_started`
