@@ -4,7 +4,7 @@
 - version: 0.2
 - status: draft
 - owner: dzc
-- updated_at: 2026-02-15
+- updated_at: 2026-02-17
 - source_of_truth: `docs/PROJECT_CHARTER.md`
 
 ## 1. Goal
@@ -65,7 +65,7 @@
 | `edge_bps` | `Bps` | 估计边际收益 |
 | `confidence` | Decimal(0..1) | 信号置信度 |
 | `reason` | string | 触发原因摘要 |
-| `inputs` | map | 核心输入快照 |
+| `inputs` | json | 核心输入快照（持久化与回放原始载荷） |
 | `ts_decision_ms` | `TsMs` | 决策时间 |
 
 `inputs` 在策略 v1（`book_edge_v1`）中 SHOULD 包含以下可执行子字段：
@@ -75,6 +75,11 @@
 - `signal.edge_after_fee_bps`
 - `signal.suggested_size`
 - `signal.ttl_ms`
+
+`inputs` 读取契约（AB-029）：
+- 关键路径 MUST 通过领域层 typed view（`OpportunityPayload`）访问 `signal/runtime/pair/bundle/legs`，禁止在 app/risk/execution 中散落字符串路径解析。
+- typed view MUST 兼容数值字段的字符串/数值两种编码（如 `entry_price/suggested_size/ttl_ms/end_ts_ms`）。
+- `signal.bundle_legs` MUST 区分三种状态：`missing` / `invalid type` / `present`（含空数组），以支持确定性错误处理。
 
 ### 4.3 SimOrderIntent
 | Field | Type | Description |

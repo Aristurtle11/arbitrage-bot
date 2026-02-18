@@ -4,9 +4,10 @@
 //      【权力】 在执行前根据硬约束判定允许或拒绝，并产出可持久化拒单事件。
 //      【约束】 仅做本地规则判定，不访问外部系统，不触发真实交易行为。
 
-use domain::{ExecutionEvent, ExecutionStatus, OpportunityEvent};
+use domain::{
+    ExecutionEvent, ExecutionStatus, OpportunityEvent, OpportunityPayload, OpportunitySide,
+};
 use rust_decimal::Decimal;
-use serde_json::Value;
 use std::collections::{HashMap, HashSet};
 
 #[derive(Debug, Clone)]
@@ -44,11 +45,10 @@ enum OrderSide {
 }
 
 impl OrderSide {
-    fn parse(raw: &str) -> Option<Self> {
-        match raw {
-            "buy" => Some(Self::Buy),
-            "sell" => Some(Self::Sell),
-            _ => None,
+    fn from_payload(side: Option<OpportunitySide>) -> Self {
+        match side.unwrap_or(OpportunitySide::Buy) {
+            OpportunitySide::Buy => Self::Buy,
+            OpportunitySide::Sell => Self::Sell,
         }
     }
 }
@@ -80,63 +80,36 @@ impl RiskGuard {
         }
     }
 
-    fn parse_single_side(opp: &OpportunityEvent) -> OrderSide {
-        opp.inputs
-            .get("signal")
-            .and_then(|signal| signal.get("side"))
-            .and_then(Value::as_str)
-            .and_then(OrderSide::parse)
-            .unwrap_or(OrderSide::Buy)
+    fn parse_single_side(payload: &OpportunityPayload) -> OrderSide {
+        OrderSide::from_payload(payload.signal.side)
     }
 
-    fn parse_bundle_leg_side(opp: &OpportunityEvent, idx: usize) -> OrderSide {
-        opp.inputs
-            .get("signal")
-            .and_then(|signal| signal.get("bundle_legs"))
-            .and_then(Value::as_array)
-            .and_then(|legs| legs.get(idx))
-            .and_then(|leg| leg.get("side"))
-            .and_then(Value::as_str)
-            .and_then(OrderSide::parse)
-            .unwrap_or(OrderSide::Buy)
+    fn parse_bundle_leg_side(payload: &OpportunityPayload, idx: usize) -> OrderSide {
+        let side = payload.signal.bundle_legs.get(idx).and_then(|leg| leg.side);
+        OrderSide::from_payload(side)
     }
 
-    fn parse_i64_from_json(value: &Value) -> Option<i64> {
-        if let Some(raw) = value.as_i64() {
-            return Some(raw);
-        }
-        if let Some(raw) = value.as_u64() {
-            return i64::try_from(raw).ok();
-        }
-        value.as_str().and_then(|raw| raw.parse::<i64>().ok())
-    }
-
-    fn market_close_ts_ms(opp: &OpportunityEvent, market_id: &str) -> Option<i64> {
+    fn market_close_ts_ms(payload: &OpportunityPayload, market_id: &str) -> Option<i64> {
         let market_id = market_id.trim();
         if market_id.is_empty() {
             return None;
         }
 
-        if let Some(end_ts_ms) = opp
-            .inputs
-            .get("pair")
-            .and_then(|pair| pair.get("end_ts_ms"))
-            .and_then(Self::parse_i64_from_json)
-            .filter(|value| *value > 0)
-        {
-            return Some(end_ts_ms);
-        }
-
-        opp.inputs
-            .get("runtime")
-            .and_then(|runtime| runtime.get("active_market_end_ts_ms"))
-            .and_then(|map| map.get(market_id))
-            .and_then(Self::parse_i64_from_json)
+        payload
+            .pair
+            .end_ts_ms
+            .or_else(|| {
+                payload
+                    .runtime
+                    .active_market_end_ts_ms
+                    .get(market_id)
+                    .copied()
+            })
             .filter(|value| *value > 0)
     }
 
     fn reject_closed_market_if_needed(
-        opp: &OpportunityEvent,
+        payload: &OpportunityPayload,
         market_id: &str,
         side: OrderSide,
         now_ms: i64,
@@ -145,7 +118,7 @@ impl RiskGuard {
         if !matches!(side, OrderSide::Buy) {
             return None;
         }
-        let end_ts_ms = Self::market_close_ts_ms(opp, market_id)?;
+        let end_ts_ms = Self::market_close_ts_ms(payload, market_id)?;
         if now_ms < end_ts_ms {
             return None;
         }
@@ -166,9 +139,10 @@ impl RiskGuard {
         order_size: Decimal,
         now_ms: i64,
     ) -> RiskDecision {
-        let side = Self::parse_single_side(opp);
+        let payload = opp.typed_payload();
+        let side = Self::parse_single_side(&payload);
         if let Some(decision) =
-            Self::reject_closed_market_if_needed(opp, &opp.market_id, side, now_ms, order_size)
+            Self::reject_closed_market_if_needed(&payload, &opp.market_id, side, now_ms, order_size)
         {
             return decision;
         }
@@ -307,6 +281,7 @@ impl RiskGuard {
         let mut bundle_total_order_size = Decimal::ZERO;
         let mut bundle_total_buy_order_size = Decimal::ZERO;
         let mut touched_markets = HashSet::new();
+        let payload = opp.typed_payload();
         for (idx, leg) in legs.iter().enumerate() {
             if leg.market_id.trim().is_empty() {
                 return RiskDecision::Reject {
@@ -338,10 +313,10 @@ impl RiskGuard {
             bundle_total_order_size += leg.order_size;
             touched_markets.insert(leg.market_id.clone());
 
-            let side = Self::parse_bundle_leg_side(opp, idx);
+            let side = Self::parse_bundle_leg_side(&payload, idx);
             if matches!(side, OrderSide::Buy) {
                 if let Some(decision) = Self::reject_closed_market_if_needed(
-                    opp,
+                    &payload,
                     &leg.market_id,
                     side,
                     now_ms,
@@ -413,7 +388,7 @@ impl RiskGuard {
             self.last_submit_by_market.insert(market_id.clone(), now_ms);
         }
         for (idx, leg) in legs.iter().enumerate() {
-            let side = Self::parse_bundle_leg_side(opp, idx);
+            let side = Self::parse_bundle_leg_side(&payload, idx);
             if matches!(side, OrderSide::Buy) {
                 self.last_buy_by_market
                     .insert(leg.market_id.clone(), now_ms);
@@ -524,23 +499,8 @@ pub fn build_risk_rejection_event(
     error_code: &'static str,
     ts_execution_ms: i64,
 ) -> ExecutionEvent {
-    let market_slug = [
-        ["runtime", "market_slug"].as_slice(),
-        ["pair", "slug"].as_slice(),
-        ["market", "slug"].as_slice(),
-    ]
-    .into_iter()
-    .find_map(|path| {
-        let mut cursor = &opp.inputs;
-        for segment in path {
-            cursor = cursor.get(*segment)?;
-        }
-        cursor
-            .as_str()
-            .map(str::trim)
-            .filter(|value| !value.is_empty())
-            .map(ToString::to_string)
-    });
+    let payload = opp.typed_payload();
+    let market_slug = payload.market_slug();
     let order_id = format!("order-{}", opp.opportunity_id);
     ExecutionEvent {
         execution_event_id: format!("exec:{order_id}:rejected"),

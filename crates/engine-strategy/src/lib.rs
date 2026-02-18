@@ -1118,7 +1118,7 @@ pub fn build_builtin_strategy(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use domain::{DataSource, MarketEvent};
+    use domain::{DataSource, MarketEvent, OpportunitySide};
 
     struct FixedStrategy {
         id: String,
@@ -1179,9 +1179,10 @@ mod tests {
         assert_eq!(out[0].strategy_id, "placeholder_v1");
         assert!(out[0].opportunity_id.starts_with("placeholder_v1-opp-"));
         assert!(out[0].edge_bps >= 1);
+        let payload = out[0].typed_payload();
         assert!(
-            out[0].inputs["signal"]["entry_price"].is_string(),
-            "entry_price should be persisted as decimal string"
+            payload.signal.entry_price.is_some(),
+            "entry_price should be persisted in typed payload"
         );
     }
 
@@ -1439,8 +1440,8 @@ mod tests {
             HashSet::from(["complement_arb_mid_v1", "complement_arb_5m_v1"])
         );
         for opp in &second {
-            let version = opp.inputs.get("strategy_version").and_then(|v| v.as_str());
-            assert_eq!(version, Some(opp.strategy_id.as_str()));
+            let version = opp.typed_payload().strategy_version;
+            assert_eq!(version.as_deref(), Some(opp.strategy_id.as_str()));
         }
     }
 
@@ -2136,7 +2137,10 @@ mod tests {
             .expect("second leg should emit entry");
         assert_eq!(entry.len(), 1);
         assert_eq!(entry[0].market_id, "yes-token");
-        assert_eq!(entry[0].inputs["signal"]["side"], "buy");
+        assert_eq!(
+            entry[0].typed_payload().signal.side,
+            Some(OpportunitySide::Buy)
+        );
 
         let exit = strategy
             .on_market_event(
@@ -2148,7 +2152,10 @@ mod tests {
             .expect("exit leg should emit early sell");
         assert_eq!(exit.len(), 1);
         assert_eq!(exit[0].market_id, "yes-token");
-        assert_eq!(exit[0].inputs["signal"]["side"], "sell");
+        assert_eq!(
+            exit[0].typed_payload().signal.side,
+            Some(OpportunitySide::Sell)
+        );
 
         let _ = strategy
             .on_market_event(

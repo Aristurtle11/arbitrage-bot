@@ -11,7 +11,8 @@
 - 当前已补充市场状态聚合基线：`MarketStateStore` 对快照+增量事件做状态补全并喂给策略（`AB-011`）。
 - 当前已补充按 `market slug` 自动订阅能力：运行时可解析全部 outcome token ids（`AB-012`）。
 - 当前 process stage 已重排为质量优先：先过数据正确性闸门（`AB-013`），再推进策略与 paper 执行（`AB-003/AB-004`），云端观测基线（`AB-014`）后置到 near-live 阶段。
-- 当前主线阶段已切换到套利实施（`PS-5`）：优先推进真实套利机会检测与 paper 盈亏验证，云监控建设后置。
+- 当前架构整改优先通道（`PS-4A`）已完成：`R-001..R-006`（`AB-028..AB-033`）全部收敛，主链路边界与契约风险已按计划收口。
+- 当前套利实施阶段（`PS-5`）可恢复推进，后续增量按 backlog 继续执行。
 - 当前已落地数据正确性闸门基线（`AB-013`）：normalizer 语义校验 + `data_integrity_error` 分类日志 + replay 确定性测试 + 抽样对照流程。
 - 当前已收紧时间语义约束：`ts_event_ms` 必须来自上游 timestamp，缺失/非法将按 `invalid_ts_event_ms` 拒绝并丢弃消息。
 - 当前已落地严格字段门禁与阈值告警（`AB-019`）：按消息形态执行必填字段拒绝（含 `unknown_message_shape`），并在完整性错误率/连续错误超阈值时触发升级告警。
@@ -38,7 +39,8 @@
 - 当前已收敛运行边界：`app` 默认低噪音日志，交易行为观测优先基于事件存储外置统计，`scripts/check-app-boundary.sh` 作为自动边界守卫。
 - 当前已精简脚本集：移除阶段性低复用校验脚本，保留治理守卫、MVP smoke、交易行为报告与候选扫描核心脚本。
 - 当前 PS-4 执行进度：`AB-015/AB-016/AB-017/AB-018` 已完成。
-- 当前 PS-5 执行进度：`AB-020/AB-021/AB-022/AB-023/AB-025/AB-026/AB-027` 已完成，正在推进真实行情严格阈值机会密度与 paper 盈亏验证。
+- 当前 PS-4A 执行进度：`AB-028/AB-029/AB-030/AB-031/AB-032/AB-033` 全部完成（degraded_mode 契约修复 + Opportunity payload typed contract + app 入口拆分 + `/book` 能力收敛 + 后台任务监督 + dedup 有界化与存储测试基线补齐）。
+- 当前 PS-5 执行进度：`AB-020/AB-021/AB-022/AB-023/AB-025/AB-026/AB-027` 已完成，后续增量工作可在当前基线上继续推进。
 - 当前已登记 post-paper 策略硬化待办（`AB-024`）：互补腿身份校验、跨腿时序约束、paper 成交模型偏差校准、bundle 非原子风险评估与覆盖率改进，计划在 14 天 paper 结果评审后启动。
 
 | 成员 | 地位 | 功能 |
@@ -46,6 +48,7 @@
 | [PROJECT_CHARTER.md](PROJECT_CHARTER.md) | 项目章程 | 定义问题、目标、范围、里程碑、DoD |
 | [AI_PLAYBOOK.md](AI_PLAYBOOK.md) | AI 执行规范 | 规定 AI 读取优先级、实现流程与文档契约 |
 | [BACKLOG.yaml](BACKLOG.yaml) | 任务真理源 | 维护任务拆解、依赖、验收标准与状态 |
+| [ARCH_REMEDIATION_PLAN.md](ARCH_REMEDIATION_PLAN.md) | 架构整改优先清单 | 记录当前最高优先级问题、执行顺序与完成契约 |
 | [FRACTAL_AUTONOMY_INTEGRATION.md](FRACTAL_AUTONOMY_INTEGRATION.md) | 分形集成指南 | 说明本仓库 L1-L4 映射、脚本用法、迁移策略 |
 | [ARCHITECTURE.md](ARCHITECTURE.md) | 架构蓝图 | 定义模块边界、数据流、失败路径与扩展钩子 |
 | [DOMAIN_MODEL.md](DOMAIN_MODEL.md) | 领域模型规范 | 统一核心实体、字段语义、时间与精度约束 |

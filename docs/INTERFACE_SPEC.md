@@ -4,7 +4,7 @@
 - version: 0.2
 - status: draft
 - owner: dzc
-- updated_at: 2026-02-15
+- updated_at: 2026-02-18
 - source_of_truth: `docs/ARCHITECTURE.md`
 
 ## 1. Goal
@@ -79,6 +79,10 @@ pub trait EventStore {
 - C10: `EventNormalizer` MUST 执行消息形态必填字段校验：`ws_book/rest_snapshot/mock_book_like` 需完整 top-of-book 与 depth；`ws_price_change` 需 price + side size + top-of-book；未知形态 MUST 拒绝并返回 `unknown_message_shape`。
 - C11: 当 `OpportunityEvent.inputs.signal.bundle_legs` 存在时，`ExecutionEngine` MUST 执行多腿 bundle 路径并产出 leg + bundle 执行事件；`RiskGuard` MUST 同时执行 leg-level 与 bundle-level 校验。
 - C12: 当 `market-select-mode=auto` 时，orchestrator MUST 维护候选池扫描通道；候选扫描失败 MUST 不中断主链路行情消费，仅记录告警并继续当前 active pair。
+- C13: `OpportunityEvent.inputs` 的读取 MUST 经由 `domain::OpportunityPayload` typed view，app/risk/execution/strategy 不得在关键路径直接依赖字符串 key 提取交易关键字段。
+- C14: CLOB `/book` top-of-book 拉取与 JSON 解析 MUST 通过 `adapters-market` 统一 helper（`fetch_polymarket_top_of_book`）实现；app 层不得重复实现重试与字段解析逻辑。
+- C15: scanner 与 closeout monitor 等后台协程 MUST 由 orchestrator 监督（持有 `JoinHandle`、异常退出退避重启、停机显式 shutdown + join），不得仅靠 channel 断开被动感知。
+- C16: ingestion 与 storage 的 dedup 缓存 MUST 采用有界策略；缓存淘汰后允许旧幂等键再次进入写入/处理路径，行为需可测试与可解释。
 
 ## 5. Timeout and Retry Baseline
 | Interface | Timeout | Retry |

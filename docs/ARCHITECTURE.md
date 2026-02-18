@@ -4,7 +4,7 @@
 - version: 0.2
 - status: draft
 - owner: dzc
-- updated_at: 2026-02-16
+- updated_at: 2026-02-18
 - source_of_truth: `docs/PROJECT_CHARTER.md`
 
 ## 1. Goal
@@ -70,12 +70,12 @@ MVP 的重点是可追踪、可测试、可扩展，不是策略收益最大化�
 ## 4. Module Boundaries
 | Module | Responsibility | Input | Output |
 | --- | --- | --- | --- |
-| Ingestion Adapter | 连接 WS/REST 并管理重连、补全 | Raw WS msg, REST snapshot | RawMarketMessage |
+| Ingestion Adapter | 连接 WS/REST 并管理重连、补全；提供统一 `/book` top-of-book 拉取与解析能力给 scanner/closeout 复用 | Raw WS msg, REST snapshot, `/book` query | RawMarketMessage, top-of-book snapshot |
 | MergeCoordinator | 执行补洞、去重、重排与窗口关闭 | RawMarketMessage | OrderedRawMessage |
 | Normalizer | 统一不同来源消息格式 | OrderedRawMessage | `MarketEvent` |
 | MarketState Store | 聚合快照与增量消息，维护最新盘口状态 | `MarketEvent` | Hydrated `MarketEvent` |
-| Candidate Pool Scanner | 在 auto 模式按策略语义并发扫描活跃市场，维护候选排序与切换建议（互补套利或尾盘高胜率） | Gamma market list + CLOB `/book` | `ActiveMarketSelection` update |
-| Closeout Position Monitor | 在 closeout 策略下维护“已成交”仓位集合，独立轮询持仓腿与对冲腿 `/book`，在 `p>=0.99` 或到期时发出 sell 机会 | Buy fill execution outcome + CLOB `/book` | `OpportunityEvent(side=sell)` |
+| Candidate Pool Scanner | 在 auto 模式按策略语义并发扫描活跃市场，维护候选排序与切换建议（互补套利或尾盘高胜率） | Gamma market list + Ingestion Adapter top-of-book accessor | `ActiveMarketSelection` update |
+| Closeout Position Monitor | 在 closeout 策略下维护“已成交”仓位集合，独立轮询持仓腿与对冲腿 top-of-book，在 `p>=0.99` 或到期时发出 sell 机会 | Buy fill execution outcome + Ingestion Adapter top-of-book accessor | `OpportunityEvent(side=sell)` |
 | Strategy Engine | 运行策略接口并生成机会事件（`book_edge_v1` / `complement_arb_v1` / `complement_arb_mid_v1` / `complement_arb_5m_v1` / `closeout_prob_v1`） | Hydrated `MarketEvent` | `OpportunityEvent` |
 | Risk Guard | 执行前风险裁决（单笔上限、总敞口、冷却、重入锁、熔断、余额校验；bundle 场景含 leg-level + bundle-level 校验），并维护 paper 资金池买入扣减/卖出回款 | `OpportunityEvent` + runtime risk config | allow/reject decision + reason code |
 | Paper Execution Engine | 基于盘口输入的模拟订单状态机（含 partial/timeout/cancel；支持 `signal.bundle_legs` 多腿 bundle） | `OpportunityEvent` | `ExecutionEvent` |
@@ -84,14 +84,16 @@ MVP 的重点是可追踪、可测试、可扩展，不是策略收益最大化�
 
 ## 5. Process Model
 - MVP 采用单进程、多任务 async 模型（Tokio）。
+- scanner 与 closeout monitor 等后台任务 MUST 通过统一监督器持有 `JoinHandle`，并具备异常退出重启退避与显式 shutdown 协议。
 - 模块间通信默认使用 bounded channel，防止无限堆积。
+- ingestion/store 的 dedup 状态 MUST 使用有界缓存或可回收策略，避免长期运行内存无界增长。
 - 通道满时 MUST 记录 backpressure 事件，并执行降级策略（见 `docs/ERROR_POLICY.md`）。
 - 运行模式分层：
   - `low-latency`（默认）：仅保留终态执行事件持久化，降低热路径 I/O。
   - `debug-replay`：保留 market/opportunity/execution 全链路事件，支持完整回放与定位。
 - 市场选择分层：
   - `manual`（默认）：使用 `--market-ids` 或 `--market-slug` 固定订阅。
-- `auto`：在 app 内启用候选池扫描循环（bounded workers）；`complement_arb_v1` 走 implied-cost pair 扫描；`complement_arb_mid_v1` 聚焦未来 1 小时内 `15m|hourly` 市场；`complement_arb_5m_v1` 聚焦未来 1 小时内 `5m` 市场；`closeout_prob_v1` 走 2h closeout + dominant probability（`0.8 <= p < 0.98`）扫描（分页拉取并覆盖窗口全量候选，`/book` 请求带重试退避），并默认排除 Crypto/股票相关竞猜市场，再根据 edge improvement 动态切换 active pair。
+- `auto`：在 app 内启用候选池扫描循环（bounded workers）；`complement_arb_v1` 走 implied-cost pair 扫描；`complement_arb_mid_v1` 聚焦未来 1 小时内 `15m|hourly` 市场；`complement_arb_5m_v1` 聚焦未来 1 小时内 `5m` 市场；`closeout_prob_v1` 走 2h closeout + dominant probability（`0.8 <= p < 0.98`）扫描（分页拉取并覆盖窗口全量候选，`/book` 请求重试退避由 `adapters-market` 统一实现），并默认排除 Crypto/股票相关竞猜市场，再根据 edge improvement 动态切换 active pair。
 - `closeout_prob_v1` 市场边界：无论 manual 还是 auto，策略初始化阶段 MUST 排除 Crypto/股票相关竞猜市场，不得进入尾盘机会检测链路。
 - 当前套利策略基线：`complement_arb_v1` 可在成对市场上识别 implied cost 互补机会（兼容 legacy 全域扫描）；`complement_arb_mid_v1` 与 `complement_arb_5m_v1` 在 auto 模式下分别聚焦 `15m|hourly` 与 `5m` 短周期候选池；`closeout_prob_v1` 可在 `time_to_end<=2h` 且 dominant leg implied probability 位于 `(0.8, 0.98)` 时生成单腿高胜率机会（按 `p_est=1` 扣费后正边际约束）；closeout 提前止盈卖出由 app 内独立 `Closeout Position Monitor` 基于“真实成交仓位”触发（`p>=0.99` 或到期强平），避免因 active pair 切换丢失止盈观察；执行层已支持单腿与多腿 paper 事件时间线回放。
 - closeout 闭盘防护：对已过 `end_ts_ms` 的 active market，主链路 MUST 在 normalizer 前丢弃 raw 消息，并 SHOULD 在 Polymarket 模式收缩 WS 订阅移除闭盘 token；执行前风控仍以 `RISK_MARKET_CLOSED` 作为最终买单兜底。

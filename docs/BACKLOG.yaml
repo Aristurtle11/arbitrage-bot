@@ -1,7 +1,7 @@
 meta:
   project_name: Arbitrage Bot
   version: "0.1"
-  updated_at: "2026-02-16"
+  updated_at: "2026-02-18"
   source_of_truth: "docs/PROJECT_CHARTER.md"
 
 process_stages:
@@ -52,9 +52,21 @@ process_stages:
       - Paper execution reflects book-driven fills/partial-fills/timeouts deterministically
       - External activity report can summarize execution behavior without console log dependency
 
+  - id: PS-4A
+    name: Architecture Remediation Priority Lane
+    status: done
+    objective: 以架构审查结论为主线，优先解决高耦合与契约漂移风险，恢复“可维护/可扩展/可理解”工程基线。
+    items: [AB-028, AB-029, AB-030, AB-031, AB-032, AB-033]
+    stage_exit_criteria:
+      - `docs/ARCH_REMEDIATION_PLAN.md` 中 `R-001` 到 `R-006` 全部完成
+      - degraded_mode 行为与 ERROR_POLICY 契约一致
+      - app 编排入口完成模块化拆分并保持端到端回归通过
+      - 重复解析/数据访问逻辑收敛到明确边界
+      - 长稳风险（去重内存增长、存储路径测试空缺）得到治理
+
   - id: PS-5
     name: Arbitrage Implementation
-    status: in_progress
+    status: pending
     objective: 在真实公开行情上落地可执行套利机会检测并进入 paper 盈亏验证。
     items: [AB-020, AB-021, AB-022, AB-023, AB-025, AB-026, AB-027]
     stage_exit_criteria:
@@ -601,3 +613,111 @@ items:
       - Breaking changes always linked to ADR and migration notes
     dod:
       - docs update validated in pre-commit
+
+  - id: AB-028
+    title: Enforce degraded-mode strategy suppression contract
+    priority: P0
+    status: done
+    type: reliability
+    dependencies: [AB-019]
+    scope:
+      - 在 `degraded_mode` 下暂停策略机会输出与执行触发，仅保留必要健康日志与数据质量统计
+      - 恢复逻辑按“连续健康心跳”而非单次静默窗口判定
+      - 将实现与 `docs/ERROR_POLICY.md`、`docs/OBSERVABILITY_SPEC.md` 对齐
+    acceptance_criteria:
+      - 触发 `data_integrity_alert_threshold_exceeded` 后不再发出新 `OpportunityEvent`
+      - 仅在满足连续健康条件后退出 `degraded_mode` 并恢复机会输出
+      - 对应单元/集成测试覆盖 enter/hold/recover 三个阶段
+    dod:
+      - cargo test -p app
+      - docs/ERROR_POLICY.md and docs/OBSERVABILITY_SPEC.md consistency check
+
+  - id: AB-029
+    title: Introduce typed opportunity payload contract
+    priority: P0
+    status: done
+    type: architecture
+    dependencies: [AB-028]
+    scope:
+      - 用强类型结构替代关键路径 `OpportunityEvent.inputs` 字符串路径解析
+      - 统一定义 signal/runtime/pair/bundle 载荷契约并提供向后兼容迁移层
+      - 收敛 app/risk/execution/strategy 对 JSON 动态字段的直接依赖
+    acceptance_criteria:
+      - 核心执行路径不再依赖手写字符串 key 提取关键交易字段
+      - 字段变更可在编译期暴露影响而不是运行时静默漂移
+      - 迁移期间回放与现有样例保持兼容
+    dod:
+      - cargo test --all
+      - docs/DOMAIN_MODEL.md and docs/INTERFACE_SPEC.md updated
+
+  - id: AB-030
+    title: Decompose app orchestrator from oversized main.rs
+    priority: P0
+    status: done
+    type: architecture
+    dependencies: [AB-029]
+    scope:
+      - 将 `crates/app/src/main.rs` 拆分为 config/orchestrator/scanner/monitor/runtime_health 等模块
+      - 保持交易主链路“窄而稳”，避免非主链路逻辑继续堆叠在入口文件
+      - 迁移现有测试并保持行为回归一致
+    acceptance_criteria:
+      - `main.rs` 仅保留启动与组装职责，核心逻辑迁移至独立模块
+      - 模块边界与职责可从目录结构直接识别
+      - 现有端到端与关键单测全部通过
+    dod:
+      - cargo test -p app
+      - crates/app/src/INDEX.md updated
+
+  - id: AB-031
+    title: Consolidate duplicated parsing and market book access logic
+    priority: P0
+    status: done
+    type: architecture
+    dependencies: [AB-030]
+    scope:
+      - 合并重复的 decimal/time/json 解析工具，建立单一实现
+      - 统一 `/book` 拉取与 top-of-book 解析边界，避免 app 与 adapter 双写
+      - 明确“domain trait + adapter impl”调用关系，减少跨层泄漏
+    acceptance_criteria:
+      - 关键解析逻辑仅保留一套可复用实现
+      - `/book` 相关调用路径在架构上可追踪且无重复分叉
+      - 对应测试覆盖统一实现与错误分支
+    dod:
+      - cargo test --all
+      - docs/ARCHITECTURE.md and docs/INTERFACE_SPEC.md reviewed/updated
+
+  - id: AB-032
+    title: Add supervised lifecycle for background async tasks
+    priority: P0
+    status: done
+    type: reliability
+    dependencies: [AB-031]
+    scope:
+      - 为 scanner/closeout monitor 等后台协程引入统一监督与退出协议
+      - 捕获任务异常退出并执行告警/重启/backoff 策略
+      - 将任务状态纳入生命周期日志与停机流程
+    acceptance_criteria:
+      - 后台任务 panic 或异常退出可被主动感知并处理
+      - 重启与退避策略可配置且不会中断主链路
+      - 优雅停机时后台任务可受控收敛
+    dod:
+      - cargo test -p app
+      - docs/OBSERVABILITY_SPEC.md updated if event model changed
+
+  - id: AB-033
+    title: Bound dedup memory and complete storage adapter test baseline
+    priority: P0
+    status: done
+    type: reliability
+    dependencies: [AB-032]
+    scope:
+      - 为 ingestion/store 去重状态增加有界策略或可回收机制
+      - 为 `adapters-storage` 增加 append/load_range/flush/idempotency 行为测试
+      - 验证长时间运行下内存与回放路径稳定性基线
+    acceptance_criteria:
+      - 去重状态不再无限增长且策略行为可解释
+      - 存储适配层具备覆盖关键路径的自动化测试
+      - 长稳风险有明确监控字段或校验脚本
+    dod:
+      - cargo test --all
+      - docs/TEST_STRATEGY.md updated

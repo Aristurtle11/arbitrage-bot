@@ -24,6 +24,35 @@ use tracing::{debug, info, warn};
 
 type WsConnection = WebSocketStream<MaybeTlsStream<TcpStream>>;
 
+const DEFAULT_TOP_OF_BOOK_FETCH_MAX_ATTEMPTS: usize = 3;
+const DEFAULT_TOP_OF_BOOK_FETCH_RETRY_BASE_DELAY_MS: u64 = 150;
+const DEFAULT_DEDUP_CACHE_CAPACITY: usize = 100_000;
+
+#[derive(Debug, Clone)]
+pub struct TopOfBook {
+    pub best_bid: Decimal,
+    pub best_ask: Decimal,
+    pub best_bid_size: Decimal,
+    pub best_ask_size: Decimal,
+}
+
+#[derive(Debug, Clone, Copy)]
+pub struct TopOfBookFetchPolicy {
+    pub timeout_ms: u64,
+    pub max_attempts: usize,
+    pub retry_base_delay_ms: u64,
+}
+
+impl TopOfBookFetchPolicy {
+    pub fn with_defaults(timeout_ms: u64) -> Self {
+        Self {
+            timeout_ms,
+            max_attempts: DEFAULT_TOP_OF_BOOK_FETCH_MAX_ATTEMPTS,
+            retry_base_delay_ms: DEFAULT_TOP_OF_BOOK_FETCH_RETRY_BASE_DELAY_MS,
+        }
+    }
+}
+
 fn parse_decimal(value: &Value) -> Option<Decimal> {
     match value {
         Value::String(s) => Decimal::from_str(s).ok(),
@@ -53,6 +82,152 @@ fn parse_levels(value: Option<&Value>) -> Vec<OrderBookLevel> {
     }
 
     out
+}
+
+fn select_best_bid(levels: &[OrderBookLevel]) -> Option<(Decimal, Decimal)> {
+    let mut best_price: Option<Decimal> = None;
+    let mut best_size = Decimal::ZERO;
+    for level in levels {
+        if level.price <= Decimal::ZERO || level.size <= Decimal::ZERO {
+            continue;
+        }
+        match best_price {
+            Some(current) if level.price < current => {}
+            Some(current) if level.price == current => {
+                best_size = best_size.max(level.size);
+            }
+            _ => {
+                best_price = Some(level.price);
+                best_size = level.size;
+            }
+        }
+    }
+    best_price.map(|price| (price, best_size))
+}
+
+fn select_best_ask(levels: &[OrderBookLevel]) -> Option<(Decimal, Decimal)> {
+    let mut best_price: Option<Decimal> = None;
+    let mut best_size = Decimal::ZERO;
+    for level in levels {
+        if level.price <= Decimal::ZERO || level.size <= Decimal::ZERO {
+            continue;
+        }
+        match best_price {
+            Some(current) if level.price > current => {}
+            Some(current) if level.price == current => {
+                best_size = best_size.max(level.size);
+            }
+            _ => {
+                best_price = Some(level.price);
+                best_size = level.size;
+            }
+        }
+    }
+    best_price.map(|price| (price, best_size))
+}
+
+fn parse_top_of_book_payload(payload: &Value) -> Option<TopOfBook> {
+    let bids = parse_levels(payload.get("bids"));
+    let asks = parse_levels(payload.get("asks"));
+    let (best_bid, best_bid_size) = select_best_bid(&bids)?;
+    let (best_ask, best_ask_size) = select_best_ask(&asks)?;
+    if best_ask < best_bid {
+        return None;
+    }
+
+    Some(TopOfBook {
+        best_bid,
+        best_ask,
+        best_bid_size,
+        best_ask_size,
+    })
+}
+
+pub async fn fetch_polymarket_top_of_book(
+    client: &Client,
+    rest_url: &str,
+    token_id: &str,
+    timeout_ms: u64,
+) -> Result<Option<TopOfBook>, IngestionError> {
+    fetch_polymarket_top_of_book_with_policy(
+        client,
+        rest_url,
+        token_id,
+        TopOfBookFetchPolicy::with_defaults(timeout_ms),
+    )
+    .await
+}
+
+pub async fn fetch_polymarket_top_of_book_with_policy(
+    client: &Client,
+    rest_url: &str,
+    token_id: &str,
+    policy: TopOfBookFetchPolicy,
+) -> Result<Option<TopOfBook>, IngestionError> {
+    let request_url = format!("{}/book", rest_url.trim_end_matches('/'));
+    let attempts = policy.max_attempts.max(1);
+    let mut last_error =
+        IngestionError::Connection(format!("unknown /book fetch error token_id={token_id}"));
+
+    for attempt in 1..=attempts {
+        let response = match client
+            .get(&request_url)
+            .query(&[("token_id", token_id)])
+            .timeout(Duration::from_millis(policy.timeout_ms))
+            .send()
+            .await
+        {
+            Ok(value) => value,
+            Err(err) => {
+                last_error = IngestionError::Connection(format!(
+                    "book request failed for token_id={token_id}: {err}"
+                ));
+                if attempt < attempts {
+                    let delay_ms = policy.retry_base_delay_ms.saturating_mul(attempt as u64);
+                    sleep(Duration::from_millis(delay_ms)).await;
+                    continue;
+                }
+                break;
+            }
+        };
+
+        let status = response.status();
+        if status == reqwest::StatusCode::NOT_FOUND || status == reqwest::StatusCode::BAD_REQUEST {
+            return Ok(None);
+        }
+        if !status.is_success() {
+            last_error = IngestionError::Connection(format!(
+                "book request failed for token_id={token_id} with status {status}"
+            ));
+            let retryable =
+                status.is_server_error() || status == reqwest::StatusCode::TOO_MANY_REQUESTS;
+            if retryable && attempt < attempts {
+                let delay_ms = policy.retry_base_delay_ms.saturating_mul(attempt as u64);
+                sleep(Duration::from_millis(delay_ms)).await;
+                continue;
+            }
+            break;
+        }
+
+        let body: Value = match response.json().await {
+            Ok(payload) => payload,
+            Err(err) => {
+                last_error = IngestionError::Read(format!(
+                    "invalid /book payload for token_id={token_id}: {err}"
+                ));
+                if attempt < attempts {
+                    let delay_ms = policy.retry_base_delay_ms.saturating_mul(attempt as u64);
+                    sleep(Duration::from_millis(delay_ms)).await;
+                    continue;
+                }
+                break;
+            }
+        };
+
+        return Ok(parse_top_of_book_payload(&body));
+    }
+
+    Err(last_error)
 }
 
 fn parse_timestamp_ms(value: Option<&Value>) -> i64 {
@@ -661,17 +836,41 @@ impl MarketStream for PolymarketWsMarketStream {
     }
 }
 
-#[derive(Default)]
 pub struct MergeCoordinator {
     seen: HashSet<String>,
+    seen_order: VecDeque<String>,
+    max_seen_events: usize,
     last_seq: Option<u64>,
 }
 
 impl MergeCoordinator {
+    pub fn new(max_seen_events: usize) -> Self {
+        Self {
+            seen: HashSet::new(),
+            seen_order: VecDeque::new(),
+            max_seen_events: max_seen_events.max(1),
+            last_seq: None,
+        }
+    }
+
     pub fn accept(&mut self, msg: RawMarketMessage) -> Option<OrderedRawMessage> {
-        if !self.seen.insert(msg.event_id.clone()) {
+        let event_id = msg.event_id.clone();
+        if !self.seen.insert(event_id.clone()) {
             debug!(event_id = %msg.event_id, "duplicate dropped by merge coordinator");
             return None;
+        }
+        self.seen_order.push_back(event_id);
+        if self.seen_order.len() > self.max_seen_events {
+            if let Some(evicted) = self.seen_order.pop_front() {
+                self.seen.remove(&evicted);
+                debug!(
+                    event_name = "ingestion_dedup_cache_evicted",
+                    evicted_event_id = %evicted,
+                    dedup_cache_size = self.seen_order.len(),
+                    dedup_cache_capacity = self.max_seen_events,
+                    "ingestion_dedup_cache_evicted"
+                );
+            }
         }
 
         if let Some(seq) = msg.source_seq {
@@ -688,6 +887,12 @@ impl MergeCoordinator {
         }
 
         Some(msg)
+    }
+}
+
+impl Default for MergeCoordinator {
+    fn default() -> Self {
+        Self::new(DEFAULT_DEDUP_CACHE_CAPACITY)
     }
 }
 
@@ -1171,6 +1376,118 @@ impl EventNormalizer for SimpleEventNormalizer {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::net::TcpListener;
+
+    fn test_policy(timeout_ms: u64) -> TopOfBookFetchPolicy {
+        TopOfBookFetchPolicy {
+            timeout_ms,
+            max_attempts: 1,
+            retry_base_delay_ms: 0,
+        }
+    }
+
+    async fn spawn_single_response_server(status_line: &str, body: &str) -> String {
+        let listener = TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind test listener");
+        let addr = listener.local_addr().expect("read test listener addr");
+        let response = format!(
+            "HTTP/1.1 {status_line}\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}",
+            body.len()
+        );
+
+        tokio::spawn(async move {
+            if let Ok((mut socket, _)) = listener.accept().await {
+                let mut req_buf = [0_u8; 1024];
+                let _ = socket.read(&mut req_buf).await;
+                let _ = socket.write_all(response.as_bytes()).await;
+            }
+        });
+
+        format!("http://{addr}")
+    }
+
+    #[test]
+    fn parse_top_of_book_payload_extracts_best_levels() {
+        let payload = serde_json::json!({
+            "bids": [
+                {"price": "0.40", "size": "10"},
+                {"price": "0.45", "size": "2"},
+                {"price": "0.45", "size": "7"}
+            ],
+            "asks": [
+                {"price": "0.55", "size": "1"},
+                {"price": "0.52", "size": "5"},
+                {"price": "0.52", "size": "3"}
+            ]
+        });
+
+        let top = parse_top_of_book_payload(&payload).expect("top of book should parse");
+        assert_eq!(top.best_bid, Decimal::new(45, 2));
+        assert_eq!(top.best_ask, Decimal::new(52, 2));
+        assert_eq!(top.best_bid_size, Decimal::new(7, 0));
+        assert_eq!(top.best_ask_size, Decimal::new(5, 0));
+    }
+
+    #[test]
+    fn parse_top_of_book_payload_rejects_empty_or_crossed_book() {
+        let empty_payload = serde_json::json!({
+            "bids": [],
+            "asks": []
+        });
+        assert!(parse_top_of_book_payload(&empty_payload).is_none());
+
+        let crossed_payload = serde_json::json!({
+            "bids": [{"price": "0.60", "size": "2"}],
+            "asks": [{"price": "0.58", "size": "2"}]
+        });
+        assert!(parse_top_of_book_payload(&crossed_payload).is_none());
+    }
+
+    #[tokio::test]
+    async fn fetch_top_of_book_returns_none_for_404() {
+        let base_url = spawn_single_response_server("404 Not Found", "{}").await;
+        let client = Client::new();
+        let result = fetch_polymarket_top_of_book_with_policy(
+            &client,
+            &base_url,
+            "token-1",
+            test_policy(200),
+        )
+        .await
+        .expect("404 should map to None");
+        assert!(result.is_none());
+    }
+
+    #[tokio::test]
+    async fn fetch_top_of_book_returns_read_error_for_invalid_json() {
+        let base_url = spawn_single_response_server("200 OK", "{bad-json").await;
+        let client = Client::new();
+        let err = fetch_polymarket_top_of_book_with_policy(
+            &client,
+            &base_url,
+            "token-1",
+            test_policy(200),
+        )
+        .await
+        .expect_err("invalid json should fail");
+        assert!(matches!(err, IngestionError::Read(_)));
+    }
+
+    #[tokio::test]
+    async fn fetch_top_of_book_returns_connection_error_when_unreachable() {
+        let client = Client::new();
+        let err = fetch_polymarket_top_of_book_with_policy(
+            &client,
+            "http://127.0.0.1:1",
+            "token-1",
+            test_policy(50),
+        )
+        .await
+        .expect_err("unreachable host should fail");
+        assert!(matches!(err, IngestionError::Connection(_)));
+    }
 
     #[test]
     fn merge_coordinator_drops_duplicates() {
@@ -1202,6 +1519,44 @@ mod tests {
 
         assert!(merge.accept(msg.clone()).is_some());
         assert!(merge.accept(msg).is_none());
+    }
+
+    #[test]
+    fn merge_coordinator_evicts_old_dedup_keys_with_bounded_capacity() {
+        let mut merge = MergeCoordinator::new(2);
+        let build = |event_id: &str, seq: u64| RawMarketMessage {
+            event_id: event_id.to_string(),
+            run_id: "run".to_string(),
+            source: DataSource::Ws,
+            market_id: "m1".to_string(),
+            outcome_id: None,
+            best_bid: Some(Decimal::new(50, 2)),
+            best_ask: Some(Decimal::new(51, 2)),
+            last_trade: None,
+            bid_size: None,
+            ask_size: None,
+            book_bids: vec![OrderBookLevel {
+                price: Decimal::new(50, 2),
+                size: Decimal::new(10, 0),
+            }],
+            book_asks: vec![OrderBookLevel {
+                price: Decimal::new(51, 2),
+                size: Decimal::new(10, 0),
+            }],
+            source_seq: Some(seq),
+            recovery_applied: false,
+            ts_event_ms: 1_775_000_000_000,
+            ts_ingest_ms: 1_775_000_000_001,
+        };
+
+        assert!(merge.accept(build("e1", 1)).is_some());
+        assert!(merge.accept(build("e2", 2)).is_some());
+        assert!(merge.accept(build("e1", 3)).is_none());
+        assert!(merge.accept(build("e3", 4)).is_some());
+        assert!(
+            merge.accept(build("e1", 5)).is_some(),
+            "old key should be evicted after capacity rollover"
+        );
     }
 
     #[tokio::test]

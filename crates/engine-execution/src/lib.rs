@@ -7,10 +7,9 @@
 use async_trait::async_trait;
 use domain::{
     ExecutionContext, ExecutionEngine, ExecutionError, ExecutionEvent, ExecutionStatus,
-    OpportunityEvent,
+    OpportunityEvent, OpportunityPayload, OpportunitySide,
 };
 use rust_decimal::Decimal;
-use serde_json::Value;
 use tracing::{debug, info};
 
 pub struct PaperExecutionEngine {
@@ -46,11 +45,10 @@ enum Side {
 }
 
 impl Side {
-    fn parse(raw: &str) -> Option<Self> {
-        match raw {
-            "buy" => Some(Self::Buy),
-            "sell" => Some(Self::Sell),
-            _ => None,
+    fn from_payload(side: Option<OpportunitySide>) -> Self {
+        match side.unwrap_or(OpportunitySide::Buy) {
+            OpportunitySide::Buy => Self::Buy,
+            OpportunitySide::Sell => Self::Sell,
         }
     }
 }
@@ -117,11 +115,12 @@ struct ExecutionTraceContext {
 
 impl ExecutionTraceContext {
     fn from_opportunity(opp: &OpportunityEvent) -> Self {
+        let payload = opp.typed_payload();
         Self {
             opportunity_id: opp.opportunity_id.clone(),
             strategy_id: opp.strategy_id.clone(),
             market_id: opp.market_id.clone(),
-            market_slug: extract_market_slug(opp),
+            market_slug: payload.market_slug(),
         }
     }
 
@@ -132,95 +131,20 @@ impl ExecutionTraceContext {
     }
 }
 
-fn json_path<'a>(value: &'a Value, path: &[&str]) -> Option<&'a Value> {
-    let mut current = value;
-    for segment in path {
-        current = current.get(*segment)?;
-    }
-    Some(current)
-}
-
-fn parse_decimal(value: &Value) -> Option<Decimal> {
-    if let Some(raw) = value.as_str() {
-        return raw.parse::<Decimal>().ok();
-    }
-    if let Some(raw) = value.as_i64() {
-        return Some(Decimal::from(raw));
-    }
-    if let Some(raw) = value.as_u64() {
-        return Some(Decimal::from(raw));
-    }
-    value.as_f64().and_then(Decimal::from_f64_retain)
-}
-
-fn parse_i64(value: &Value) -> Option<i64> {
-    if let Some(raw) = value.as_i64() {
-        return Some(raw);
-    }
-    if let Some(raw) = value.as_u64() {
-        return i64::try_from(raw).ok();
-    }
-    if let Some(raw) = value.as_str() {
-        return raw.parse::<i64>().ok();
-    }
-    None
-}
-
-fn parse_u64(value: &Value) -> Option<u64> {
-    if let Some(raw) = value.as_u64() {
-        return Some(raw);
-    }
-    if let Some(raw) = value.as_i64() {
-        return u64::try_from(raw).ok();
-    }
-    if let Some(raw) = value.as_str() {
-        return raw.parse::<u64>().ok();
-    }
-    None
-}
-
-fn read_decimal(value: &Value, path: &[&str], default: Decimal) -> Decimal {
-    json_path(value, path)
-        .and_then(parse_decimal)
-        .unwrap_or(default)
-}
-
-fn extract_market_slug(opp: &OpportunityEvent) -> Option<String> {
-    [
-        ["runtime", "market_slug"].as_slice(),
-        ["pair", "slug"].as_slice(),
-        ["market", "slug"].as_slice(),
-    ]
-    .into_iter()
-    .find_map(|path| {
-        json_path(&opp.inputs, path)
-            .and_then(Value::as_str)
-            .map(str::trim)
-            .filter(|value| !value.is_empty())
-            .map(ToString::to_string)
-    })
-}
-
 fn parse_book_execution_input(
     opp: &OpportunityEvent,
+    payload: &OpportunityPayload,
     configured_order_size: Decimal,
     fee_bps: i64,
 ) -> Result<BookExecutionInput, ExecutionError> {
-    let side_raw = json_path(&opp.inputs, &["signal", "side"])
-        .and_then(Value::as_str)
-        .unwrap_or("buy");
-    let side = Side::parse(side_raw)
-        .ok_or_else(|| ExecutionError::InvalidOrder(format!("unsupported side: {side_raw}")))?;
+    let side = Side::from_payload(payload.signal.side);
 
-    let entry_price = json_path(&opp.inputs, &["signal", "entry_price"])
-        .and_then(parse_decimal)
-        .or_else(|| match side {
-            Side::Buy => {
-                json_path(&opp.inputs, &["market_snapshot", "best_bid"]).and_then(parse_decimal)
-            }
-            Side::Sell => {
-                json_path(&opp.inputs, &["market_snapshot", "best_ask"]).and_then(parse_decimal)
-            }
+    let entry_price = payload
+        .signal
+        .entry_price
+        .or(match side {
+            Side::Buy => payload.market_snapshot.best_bid,
+            Side::Sell => payload.market_snapshot.best_ask,
         })
         .ok_or_else(|| {
             ExecutionError::InvalidOrder("missing signal.entry_price for execution".to_string())
@@ -231,8 +155,7 @@ fn parse_book_execution_input(
         ));
     }
 
-    let suggested_size =
-        json_path(&opp.inputs, &["signal", "suggested_size"]).and_then(parse_decimal);
+    let suggested_size = payload.signal.suggested_size;
     let order_size = match suggested_size {
         Some(size) if size > Decimal::ZERO => configured_order_size.min(size),
         _ => configured_order_size,
@@ -243,18 +166,15 @@ fn parse_book_execution_input(
         ));
     }
 
-    let ttl_ms = json_path(&opp.inputs, &["signal", "ttl_ms"])
-        .and_then(parse_u64)
-        .unwrap_or(3_000);
-    let edge_after_fee_bps = json_path(&opp.inputs, &["signal", "edge_after_fee_bps"])
-        .and_then(parse_i64)
-        .unwrap_or(opp.edge_bps);
-    let gross_edge_bps = json_path(&opp.inputs, &["signal", "gross_edge_bps"])
-        .and_then(parse_i64)
+    let ttl_ms = payload.signal.ttl_ms.unwrap_or(3_000);
+    let edge_after_fee_bps = payload.signal.edge_after_fee_bps.unwrap_or(opp.edge_bps);
+    let gross_edge_bps = payload
+        .signal
+        .gross_edge_bps
         .unwrap_or(edge_after_fee_bps + fee_bps);
 
-    let bid_size = read_decimal(&opp.inputs, &["market_snapshot", "bid_size"], Decimal::ZERO);
-    let ask_size = read_decimal(&opp.inputs, &["market_snapshot", "ask_size"], Decimal::ZERO);
+    let bid_size = payload.market_snapshot.bid_size.unwrap_or(Decimal::ZERO);
+    let ask_size = payload.market_snapshot.ask_size.unwrap_or(Decimal::ZERO);
     if bid_size < Decimal::ZERO || ask_size < Decimal::ZERO {
         return Err(ExecutionError::InvalidOrder(
             "market_snapshot size must be non-negative".to_string(),
@@ -276,33 +196,22 @@ fn parse_book_execution_input(
 
 fn parse_bundle_leg_execution_input(
     opp: &OpportunityEvent,
-    leg: &Value,
+    payload: &OpportunityPayload,
+    leg: &domain::OpportunityBundleLeg,
     configured_order_size: Decimal,
     fee_bps: i64,
 ) -> Result<BookExecutionInput, ExecutionError> {
     let market_id = leg
-        .get("market_id")
-        .and_then(Value::as_str)
-        .map(str::trim)
-        .filter(|value| !value.is_empty())
-        .unwrap_or(opp.market_id.as_str())
-        .to_string();
-    let side_raw = leg.get("side").and_then(Value::as_str).unwrap_or("buy");
-    let side = Side::parse(side_raw)
-        .ok_or_else(|| ExecutionError::InvalidOrder(format!("unsupported side: {side_raw}")))?;
+        .market_id
+        .clone()
+        .unwrap_or_else(|| opp.market_id.clone());
+    let side = Side::from_payload(leg.side);
 
     let entry_price = leg
-        .get("entry_price")
-        .and_then(parse_decimal)
-        .or_else(|| match side {
-            Side::Buy => leg
-                .get("market_snapshot")
-                .and_then(|v| v.get("best_ask"))
-                .and_then(parse_decimal),
-            Side::Sell => leg
-                .get("market_snapshot")
-                .and_then(|v| v.get("best_bid"))
-                .and_then(parse_decimal),
+        .entry_price
+        .or(match side {
+            Side::Buy => leg.market_snapshot.best_ask,
+            Side::Sell => leg.market_snapshot.best_bid,
         })
         .ok_or_else(|| {
             ExecutionError::InvalidOrder(format!(
@@ -315,7 +224,7 @@ fn parse_bundle_leg_execution_input(
         )));
     }
 
-    let suggested_size = leg.get("suggested_size").and_then(parse_decimal);
+    let suggested_size = leg.suggested_size;
     let order_size = match suggested_size {
         Some(size) if size > Decimal::ZERO => configured_order_size.min(size),
         _ => configured_order_size,
@@ -326,33 +235,25 @@ fn parse_bundle_leg_execution_input(
         )));
     }
 
-    let ttl_ms = leg
-        .get("ttl_ms")
-        .and_then(parse_u64)
-        .or_else(|| json_path(&opp.inputs, &["signal", "ttl_ms"]).and_then(parse_u64))
-        .unwrap_or(3_000);
+    let ttl_ms = leg.ttl_ms.or(payload.signal.ttl_ms).unwrap_or(3_000);
     let edge_after_fee_bps = leg
-        .get("edge_after_fee_bps")
-        .and_then(parse_i64)
-        .or_else(|| json_path(&opp.inputs, &["signal", "edge_after_fee_bps"]).and_then(parse_i64))
+        .edge_after_fee_bps
+        .or(payload.signal.edge_after_fee_bps)
         .unwrap_or(opp.edge_bps);
     let gross_edge_bps = leg
-        .get("gross_edge_bps")
-        .and_then(parse_i64)
-        .or_else(|| json_path(&opp.inputs, &["signal", "gross_edge_bps"]).and_then(parse_i64))
+        .gross_edge_bps
+        .or(payload.signal.gross_edge_bps)
         .unwrap_or(edge_after_fee_bps + fee_bps);
 
-    let leg_snapshot = leg.get("market_snapshot").unwrap_or(&Value::Null);
-    let fallback_snapshot = json_path(&opp.inputs, &["market_snapshot"]).unwrap_or(&Value::Null);
-    let bid_size = leg_snapshot
-        .get("bid_size")
-        .and_then(parse_decimal)
-        .or_else(|| fallback_snapshot.get("bid_size").and_then(parse_decimal))
+    let bid_size = leg
+        .market_snapshot
+        .bid_size
+        .or(payload.market_snapshot.bid_size)
         .unwrap_or(Decimal::ZERO);
-    let ask_size = leg_snapshot
-        .get("ask_size")
-        .and_then(parse_decimal)
-        .or_else(|| fallback_snapshot.get("ask_size").and_then(parse_decimal))
+    let ask_size = leg
+        .market_snapshot
+        .ask_size
+        .or(payload.market_snapshot.ask_size)
         .unwrap_or(Decimal::ZERO);
     if bid_size < Decimal::ZERO || ask_size < Decimal::ZERO {
         return Err(ExecutionError::InvalidOrder(format!(
@@ -375,31 +276,34 @@ fn parse_bundle_leg_execution_input(
 
 fn parse_bundle_execution_input(
     opp: &OpportunityEvent,
+    payload: &OpportunityPayload,
     configured_order_size: Decimal,
     fee_bps: i64,
 ) -> Result<Option<BundleExecutionInput>, ExecutionError> {
-    let Some(bundle_legs) = json_path(&opp.inputs, &["signal", "bundle_legs"]) else {
+    if !payload.signal.bundle_legs_present {
         return Ok(None);
-    };
-    let legs = bundle_legs.as_array().ok_or_else(|| {
-        ExecutionError::InvalidOrder("signal.bundle_legs must be array".to_string())
-    })?;
-    if legs.len() < 2 {
+    }
+    if payload.signal.bundle_legs_invalid_type {
+        return Err(ExecutionError::InvalidOrder(
+            "signal.bundle_legs must be array".to_string(),
+        ));
+    }
+    if payload.signal.bundle_legs.len() < 2 {
         return Err(ExecutionError::InvalidOrder(
             "signal.bundle_legs must contain at least two legs".to_string(),
         ));
     }
 
-    let bundle_id = json_path(&opp.inputs, &["bundle", "bundle_id"])
-        .and_then(Value::as_str)
-        .map(str::trim)
-        .filter(|value| !value.is_empty())
-        .map(ToString::to_string)
+    let bundle_id = payload
+        .bundle
+        .bundle_id
+        .clone()
         .unwrap_or_else(|| format!("bundle-{}", opp.opportunity_id));
-    let mut parsed_legs = Vec::with_capacity(legs.len());
-    for leg in legs {
+    let mut parsed_legs = Vec::with_capacity(payload.signal.bundle_legs.len());
+    for leg in &payload.signal.bundle_legs {
         parsed_legs.push(parse_bundle_leg_execution_input(
             opp,
+            payload,
             leg,
             configured_order_size,
             fee_bps,
@@ -842,8 +746,9 @@ impl ExecutionEngine for PaperExecutionEngine {
 
         let ts = domain::now_ms();
         let fee_rate = Decimal::from(self.fee_bps) / Decimal::new(10_000, 0);
+        let payload = opp.typed_payload();
         if let Some(bundle_input) =
-            parse_bundle_execution_input(opp, self.order_size, self.fee_bps)?
+            parse_bundle_execution_input(opp, &payload, self.order_size, self.fee_bps)?
         {
             let events = execute_bundle(opp, &bundle_input, ts, fee_rate);
             debug!(
@@ -856,7 +761,7 @@ impl ExecutionEngine for PaperExecutionEngine {
             return Ok(events);
         }
 
-        let input = parse_book_execution_input(opp, self.order_size, self.fee_bps)?;
+        let input = parse_book_execution_input(opp, &payload, self.order_size, self.fee_bps)?;
         let order_id = format!("order-{}", opp.opportunity_id);
         let trace =
             ExecutionTraceContext::from_opportunity(opp).with_market_id(input.market_id.clone());

@@ -43,6 +43,7 @@ MVP 关注稳定性和可回归，不以性能压测为主。
 - 尾盘高胜率策略校验：`closeout_prob_v1` 需覆盖“2h 时间窗 gating”“dominant leg 概率阈值（`0.8 < p < 0.98`）”“扣费后正边际 gating”“`p>=0.99` 提前止盈卖出信号”。
 - 多腿执行校验：`engine-execution` 需覆盖“bundle 双腿成交时间线”与“任一 leg 拒绝导致 bundle 拒绝”路径；`RiskGuard` 需覆盖 bundle leg/bundle total 双层风控、余额不足拒单、市场重入锁、卖出回款释放资金路径。
 - 幂等写入与重复消息处理路径。
+- `adapters-storage` 关键路径测试：`append/load_range/flush/idempotency` 行为 MUST 覆盖，且去重缓存有界淘汰策略（eviction 后可再次写入）需有自动化测试。
 - 优雅停机路径：`shutdown -> drain -> flush` 不丢关键事件。
 - MVP 运行 smoke：`scripts/verify-mvp-smoke.sh` 验证 lifecycle/heartbeat/执行事件存在性。
 
