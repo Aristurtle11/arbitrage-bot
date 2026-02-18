@@ -31,6 +31,7 @@
 - 当前已落地套利策略基线（`AB-020`）：`complement_arb_v1` 基于成对市场的 implied cost（YES ask + NO ask + fee）识别互补套利机会并输出可回放机会字段。
 - 当前已补充互补套利分档策略：`complement_arb_mid_v1`（`15m|hourly`）与 `complement_arb_5m_v1`（`5m`）在 auto 模式下按未来 1 小时窗口分开选盘，避免把超短与中短周期同档处理。
 - 当前已固化并落地短周期扫描节奏策略：`15m|hourly` 采用 `10m baseline + boundary 5-shot`，`5m` 采用 `120s baseline + boundary 5-shot`，边界窗口全失败触发 `T+30s` 补扫；并补充第 3/4/5 请求路径（scanner/monitor/snapshot-recovery）收紧时延预算与按策略分档的断线检测/重连 SLO，详见 `SCAN_CADENCE_POLICY.md`。
+- 当前已按近线实测调优 `5m` 断线探测阈值：`stream idle-timeout` 从 `400ms` 调整为 `800ms`，用于减少“正常静默被误判为断线”的频繁恢复震荡。
 - 当前已落地尾盘高胜率策略基线（`AB-025`）：`closeout_prob_v1` 在 `time_to_end<=2h`、`0.8 < dominant leg implied probability < 0.98`、且 `p_est=1` 扣费后正边际时发出单腿机会信号，并在概率 `>=0.99` 时发出提前止盈卖出信号。
 - 当前已落地 closeout 自动选盘集成（`AB-026`）：`--market-select-mode auto` 在 `closeout_prob_v1` 下可按 2h closeout 窗口与 dominant 概率筛选候选并自动切换 active pair；扫描通道支持分页覆盖 2h 窗口并对 `/book` 请求执行重试退避。
 - 当前已补充 closeout 闭盘防护：active market 运行时上下文新增 `active_market_end_ts_ms`；raw 链路会在 normalizer 前丢弃闭盘 market 消息（低噪 `closed_market_raw_dropped`），并在 polymarket 模式尝试热切换 WS 订阅移除闭盘 token（`closed_market_unsubscribe_applied`）；风控新增 `RISK_MARKET_CLOSED` 拒绝闭盘买单，避免“发现机会但已不可交易”。

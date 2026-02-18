@@ -96,7 +96,7 @@
 
 ## 7. Disconnect and Recovery SLO
 ### 7.1 `complement_arb_5m_v1` Profile
-- disconnect detection timeout（stale guard）: `400ms`。
+- disconnect detection timeout（stale guard）: `800ms`。
 - reconnect backoff: `100ms -> 200ms -> 400ms -> 800ms`（cap `800ms`）。
 - connect timeout per attempt: `1200ms`。
 - snapshot phase timeout: `1500ms`。

@@ -137,7 +137,7 @@ data_integrity_alert_consecutive = 3
 - runtime MUST 强制应用 scanner `/book` timeout：`mid=1000ms`、`5m=600ms`（覆盖用户传入 `--scan-request-timeout-ms`）。
 - runtime MUST 派生 reconnect profile（connect/snapshot/reconnect/backoff/idle-timeout）：
   - `mid`: `2000/3000/6000ms`, backoff `200->...->1000ms`, idle-timeout `1200ms`
-  - `5m`: `1200/1500/3000ms`, backoff `100->...->800ms`, idle-timeout `400ms`
+  - `5m`: `1200/1500/3000ms`, backoff `100->...->800ms`, idle-timeout `800ms`
 
 ## 5. Validation Rules
 - V1: `runtime.mode` 在 MVP MUST 等于 `paper`。
