@@ -96,14 +96,14 @@
 
 ## 7. Disconnect and Recovery SLO
 ### 7.1 `complement_arb_5m_v1` Profile
-- disconnect detection timeout（stale guard）: `800ms`。
+- disconnect detection timeout（stale guard）: `1200ms`。
 - reconnect backoff: `100ms -> 200ms -> 400ms -> 800ms`（cap `800ms`）。
 - connect timeout per attempt: `1200ms`。
 - snapshot phase timeout: `1500ms`。
 - max reconnect/recovery elapsed: `3000ms`。
-- stale-data no-new-entry guard: 数据陈旧超过 `800ms` 时 MUST 停止新开仓，仅允许去风险退出。
+- stale-data no-new-entry guard: 数据陈旧超过 `1200ms` 时 MUST 停止新开仓，仅允许去风险退出。
 - SLO target:
-  - detection latency: `p95 < 300ms`, `p99 < 500ms`
+  - detection latency: `p95 < 600ms`, `p99 < 1000ms`
   - recovery latency: `p95 < 1.5s`, `p99 < 3s`
 
 ### 7.2 `complement_arb_mid_v1`（`15m|hourly`）Profile
