@@ -5,7 +5,7 @@ services:
       dockerfile: Dockerfile
     image: arbitrage-bot:latest
     container_name: arbitrage-bot-mid
-    restart: unless-stopped
+    restart: "no"
     stop_grace_period: 30s
     environment:
       RUST_LOG: ${RUST_LOG:-info}
@@ -19,7 +19,7 @@ services:
       - "--strategies"
       - "complement_arb_mid_v1"
       - "--min-edge-bps"
-      - "-20"
+      - "${MIN_EDGE_BPS:-8}"
       - "--max-events"
       - "-1"
       - "--scan-top-volume"
@@ -34,11 +34,20 @@ services:
       - "${BOOK_REQUEST_BUDGET_RPS:-20}"
       - "--book-request-budget-burst"
       - "${BOOK_REQUEST_BUDGET_BURST:-20}"
+      - "--risk-market-reentry-lock-ms"
+      - "${RISK_MARKET_REENTRY_LOCK_MS:-120000}"
+      - "--risk-circuit-breaker-rejections"
+      - "${RISK_CIRCUIT_BREAKER_REJECTIONS:-15}"
       - "--ws-url"
       - "wss://ws-subscriptions-clob.polymarket.com/ws/market"
       - "--rest-url"
       - "https://clob.polymarket.com"
       - "--output"
       - "/app/data/events_mid_auto.jsonl"
+    logging:
+      driver: json-file
+      options:
+        max-size: "${DOCKER_LOG_MAX_SIZE:-200m}"
+        max-file: "${DOCKER_LOG_MAX_FILE:-3}"
     volumes:
       - ./data:/app/data
